@@ -204,10 +204,18 @@ async function check($: EngineInterface, ctx: Ctx): Promise<Ended> {
   for (const branch of [config.mainBranch, config.developBranch]) {
     if (!(await isUpToDate($, root, branch))) missing.push(`origin/${branch} introuvable`)
   }
-  const tagError = checkTag(run.kind, run.tag, (await tags($, root, config.mainBranch)).all)
+  const known = (await tags($, root, config.mainBranch)).all
+  const tagError = checkTag(run.kind, run.tag, known) ?? (await localTagError($, root, run.tag, known))
   if (tagError !== null) missing.push(tagError)
   if (run.kind !== 'preprod') missing.push(...(await missingRights($, ctx)))
   return missing.length === 0 ? DONE : failed(missing.join(' ; '))
+}
+
+// A tag left in the clone by an earlier try, absent from origin: the tag step would stop on it after main is pushed.
+async function localTagError($: EngineInterface, root: string, tag: string, known: string[]): Promise<string | null> {
+  if (known.includes(tag)) return null
+  const local = await git($, root, ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}^{commit}`])
+  return local === null ? null : `Le tag ${tag} existe en local, pas sur origin : supprimez-le (git tag -d ${tag})`
 }
 
 async function missingRights($: EngineInterface, ctx: Ctx): Promise<string[]> {

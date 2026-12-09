@@ -63,30 +63,63 @@ const GITLAB: Record<string, unknown> = {
   'api projects/42/protected_branches/main': { push_access_levels: [{ access_level: 40 }] },
   'api projects/42/protected_branches/develop': { push_access_levels: [{ access_level: 30 }] },
 }
+const DEVELOP_MRS = 'api projects/42/merge_requests?state=opened&target_branch=develop&per_page=100&page=1'
+const BRANCH_FETCH = 'git fetch --prune --no-tags origin'
+const TAG_FETCH = 'git fetch --prune --no-tags origin +refs/tags/*:refs/ez-flow/tags/*'
+const FETCH_ERROR = [
+  '** WARNING: connection is not using a post-quantum key exchange algorithm.',
+  '** This session may be vulnerable to "store now, decrypt later" attacks.',
+  'fatal: unable to access origin',
+].join('\n')
 
 const ran = (stdout: string, exitCode = 0, stderr = ''): { value: ProcessRunResult } => ({
   value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
 })
 
 // The repository and GitLab the commands meet; `lines` records every command run.
-type World = { lines: string[]; copied: string[]; hasGlab: boolean; fetchFails: number; store: Map<string, unknown>; tools: ToolInfo[]; isModelDown: boolean; opened: string[] }
+type World = {
+  lines: string[]
+  copied: string[]
+  hasGlab: boolean
+  fetchFails: number
+  gitlab: Record<string, unknown>
+  store: Map<string, unknown>
+  tools: ToolInfo[]
+  isModelDown: boolean
+  opened: string[]
+  // While set, the branch fetch waits for it.
+  gate: Promise<void> | null
+}
 
 function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
   if (args === 'rev-parse --show-toplevel') return ran(`${ROOT}\n`)
-  if (args.startsWith('fetch')) return w.fetchFails-- > 0 ? ran('', 128, 'fatal: unable to access origin') : ran('')
-  if (args === 'tag --list --merged origin/main') return ran('3.12.0\n')
-  if (args === 'tag --list') return ran('3.12.0\n4.0.0-rc6\n4.0.10-rc6\n')
+  if (args.startsWith('rev-parse --verify --quiet refs/tags/')) return ran('', 1)
+  if (args === 'fetch --prune --no-tags origin') return w.fetchFails-- > 0 ? ran('', 128, FETCH_ERROR) : ran('')
+  if (args === 'for-each-ref --format=%(refname:strip=3) --merged origin/main refs/ez-flow/tags') return ran('3.12.0\n')
+  if (args === 'for-each-ref --format=%(refname:strip=3) refs/ez-flow/tags') return ran('3.12.0\n4.0.0-rc6\n4.0.10-rc6\n')
   return ran('')
 }
 
 function glabAnswer(w: World, args: string): { value: ProcessRunResult } {
   if (!w.hasGlab) return ran('', 127, 'exec: "glab": executable file not found in $PATH')
-  const body = GITLAB[args]
+  const body = w.gitlab[args]
   return body === undefined ? ran('', 1, 'HTTP 404') : ran(JSON.stringify(body))
 }
 
 function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> = {}): World {
-  const state: World = { lines: [], copied: [], hasGlab: true, fetchFails: 0, store: new Map(Object.entries(stored)), tools: [], isModelDown: false, opened: [], ...w }
+  const state: World = {
+    lines: [],
+    copied: [],
+    hasGlab: true,
+    fetchFails: 0,
+    gitlab: { ...GITLAB },
+    store: new Map(Object.entries(stored)),
+    tools: [],
+    isModelDown: false,
+    opened: [],
+    gate: null,
+    ...w,
+  }
   mock.clock(on, { now: Date.parse('2026-12-09T10:00:00Z') })
   on('store.get', (_, e) => ({ value: state.store.get(e.key) }))
   on('store.set', (_, e) => {
@@ -113,10 +146,11 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
       ? { isAnswered: false, reason: 'api-error', status: 500, error: 'server_error' }
       : { isAnswered: true, text: BUSINESS, usage: { input_tokens: 1, output_tokens: 1 } }) as ModelCompleteResult,
   }))
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     const [tool, ...rest] = e.argv
     const args = rest.join(' ')
     state.lines.push(e.argv.join(' '))
+    if (args === 'fetch --prune --no-tags origin' && state.gate !== null) await state.gate
     return tool === 'glab' ? glabAnswer(state, args) : gitAnswer(state, args)
   })
   return state
@@ -128,90 +162,125 @@ async function open($: Engine) {
   return $.ui.mount({ ...PANE, surface: 'desktop' })
 }
 
-test('Hotfix → production proposes the next tag, an existing tag greys Suivant', async ($, on) => {
+// A gate the branch fetch waits on, and how to open it.
+function gated(): { gate: Promise<void>; release: () => void } {
+  let release = () => {}
+  const gate = new Promise<void>(resolve => (release = resolve))
+  return { gate, release }
+}
+
+async function until(isMet: () => boolean): Promise<void> {
+  for (let tries = 0; tries < 10_000 && !isMet(); tries++) await Promise.resolve()
+}
+
+type Mounted = Pick<Awaited<ReturnType<typeof open>>, 'find'>
+
+const tagOf = async (ui: Mounted) => (await ui.find({ type: 'Input', key: 'tag' }))?.props.value
+const isLaunchOff = async (ui: Mounted) => (await ui.find({ type: 'Button', key: 'launch' }))?.props.dimColor
+const labelOf = async (ui: Mounted, key: string) => (await ui.find({ type: 'Button', key }))?.props.label
+
+test('Hotfix → production proposes the next tag, an existing tag greys Lancer', async ($, on) => {
   world(on)
   await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
   await $.command.run({ command: 'ez-flow', args: '' } as CommandRunInput)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    await ui.press({ key: 'hotfix' })
-    expect((await ui.find({ type: 'Input', key: 'tag' }))?.props.value).toBe('3.12.1')
-    expect((await ui.find({ type: 'Button', key: 'next' }))?.props.dimColor).toBe(false)
+    if (surface === 'terminal') expect(await tagOf(ui)).toBe('3.12.1')
+    await ui.input({ key: 'tag', text: '3.12.1', kind: 'change' })
+    expect(await isLaunchOff(ui)).toBe(false)
     await ui.input({ key: 'tag', text: '3.12.0', kind: 'change' })
     expect((await ui.find({ type: 'Text', text: /Ce tag existe déjà/ }))?.text).toBe('Ce tag existe déjà')
-    expect((await ui.find({ type: 'Button', key: 'next' }))?.props.dimColor).toBe(true)
-    await ui.press({ key: 'next' })
-    expect(await ui.find({ type: 'Input', key: 'filter' })).toBeUndefined()
-    await ui.press({ key: 'back' })
+    expect(await isLaunchOff(ui)).toBe(true)
+    await ui.press({ key: 'launch' })
+    expect(await ui.find({ type: 'Button', key: 'execute' })).toBeUndefined()
+    expect(await tagOf(ui)).toBe('3.12.0')
     await ui.unmount()
   }
 })
 
-test('in preprod, a plain X.Y.Z becomes its next release candidate', { options: PREPRODS }, async ($, on) => {
+test('the form opens on Hotfix → production, its tag and MRs loaded', async ($, on) => {
   world(on)
   const ui = await open($)
-  await ui.press({ key: 'preprod' })
-  expect((await ui.find({ type: 'Input', key: 'tag' }))?.props.value).toBe('3.13.0-rc0')
-  await ui.input({ key: 'tag', text: '4.0.0', kind: 'change' })
-  expect((await ui.find({ type: 'Input', key: 'tag' }))?.props.value).toBe('4.0.0')
-  expect(await ui.find({ type: 'Text', text: /Tag invalide/ })).toBeUndefined()
-  await ui.press({ key: 'next' })
-  await ui.press({ key: 'back' })
-  expect((await ui.find({ type: 'Input', key: 'tag' }))?.props.value).toBe('4.0.0-rc7')
+  const path = await ui.find({ type: 'Select', key: 'path' })
+  expect(path?.props.label).toBe('Parcours')
+  expect(path?.props.value).toBe('hotfix')
+  expect(await tagOf(ui)).toBe('3.12.1')
+  expect(await labelOf(ui, 'mr-12')).toBe('☐ !12 Connexion · alice · PROJ-12')
+  expect(await isLaunchOff(ui)).toBe(false)
+  expect((await ui.find({ type: 'Input', key: 'filter' }))?.props.label).toBe('MR')
+  expect((await ui.find({ type: 'Text', text: 'Résumé' }))?.text).toBe('Résumé')
+  expect(await ui.find({ type: 'Select', key: 'preprod' })).toBeUndefined()
   await ui.unmount()
 })
 
-test('in preprod, the rc is added at Suivant, not at each keystroke', { options: PREPRODS }, async ($, on) => {
+test('in preprod, a plain X.Y.Z becomes its next release candidate on Enter', { options: PREPRODS }, async ($, on) => {
   world(on)
   const ui = await open($)
-  await ui.press({ key: 'preprod' })
+  await ui.select({ key: 'path', value: 'preprod' })
+  expect((await ui.find({ type: 'Select', key: 'preprod' }))?.props.value).toBe('feature/deploy-preprod')
+  expect(await tagOf(ui)).toBe('3.13.0-rc0')
+  await ui.input({ key: 'tag', text: '4.0.0', kind: 'change' })
+  expect(await tagOf(ui)).toBe('4.0.0')
+  expect(await ui.find({ type: 'Text', text: /Tag invalide/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Tag :/ }))?.text).toBe('Tag : 4.0.0-rc7')
+  expect((await ui.find({ type: 'Text', text: /^Label/ }))?.text).toBe('Label : In testing - Preprod 1')
+  await ui.input({ key: 'tag', text: '4.0.0' })
+  expect(await tagOf(ui)).toBe('4.0.0-rc7')
+  await ui.select({ key: 'preprod', value: 'feature/deploy-preprod' })
+  expect(await tagOf(ui)).toBe('3.13.0-rc0')
+  await ui.unmount()
+})
+
+test('in preprod, the rc is added at Lancer, not at each keystroke', { options: PREPRODS }, async ($, on) => {
+  const w = world(on)
+  const ui = await open($)
+  await ui.select({ key: 'path', value: 'preprod' })
   for (const text of ['4', '4.', '4.0', '4.0.', '4.0.1', '4.0.10']) {
     await ui.input({ key: 'tag', text, kind: 'change' })
   }
-  expect((await ui.find({ type: 'Input', key: 'tag' }))?.props.value).toBe('4.0.10')
-  expect((await ui.find({ type: 'Button', key: 'next' }))?.props.dimColor).toBe(false)
-  await ui.press({ key: 'next' })
-  await ui.press({ key: 'back' })
-  expect((await ui.find({ type: 'Input', key: 'tag' }))?.props.value).toBe('4.0.10-rc7')
+  expect(await tagOf(ui)).toBe('4.0.10')
+  expect(await isLaunchOff(ui)).toBe(false)
+  await ui.press({ key: 'launch' })
+  expect((w.store.get(storeKey(ROOT)) as Run).tag).toBe('4.0.10-rc7')
+  expect((await ui.find({ type: 'Text', text: /^Release → preprod ·/ }))?.text).toBe('Release → preprod · 4.0.10-rc7 · 0 MR')
   await ui.unmount()
 })
 
-test('without the preprods option, Release → preprod is greyed with its hint', async ($, on) => {
-  const w = world(on)
+test('without the preprods option, Release → preprod is not offered, with its hint', async ($, on) => {
+  world(on)
   const ui = await open($)
-  expect((await ui.find({ type: 'Button', key: 'preprod' }))?.props.dimColor).toBe(true)
+  const options = (await ui.find({ type: 'Select', key: 'path' }))?.props.options as Array<{ value: string }>
+  expect(options.map(option => option.value)).toEqual(['hotfix', 'release'])
   expect((await ui.find({ type: 'Text', text: /Réglez/ }))?.text).toBe(
     'Réglez les branches de preprod (/plugin configure ez-flow@claude-mods)',
   )
-  await ui.press({ key: 'preprod' })
-  expect(await ui.find({ type: 'Input', key: 'tag' })).toBeUndefined()
-  expect(w.lines.some(line => line.startsWith('git fetch'))).toBe(false)
   await ui.unmount()
 })
 
-test('the MR list filters on a ticket, Lancer then Exécuter passes check to ✓', async ($, on) => {
+test('the MR list filters on a ticket, Lancer then the step button passes check to ✓', async ($, on) => {
   const w = world(on)
   const ui = await open($)
-  await ui.press({ key: 'hotfix' })
-  await ui.press({ key: 'next' })
-  expect((await ui.find({ type: 'Button', key: 'mr-12' }))?.props.label).toBe('☐ !12 Connexion · alice · PROJ-12')
-  expect((await ui.find({ type: 'Button', key: 'mr-13' }))?.props.label).toBe('☐ !13 Export · bob · PROJ-13')
+  await ui.select({ key: 'path', value: 'hotfix' })
+  expect(await labelOf(ui, 'mr-12')).toBe('☐ !12 Connexion · alice · PROJ-12')
+  expect(await labelOf(ui, 'mr-13')).toBe('☐ !13 Export · bob · PROJ-13')
   await ui.input({ key: 'filter', text: 'PROJ-12', kind: 'change' })
   expect(await ui.find({ type: 'Button', key: 'mr-12' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
   await ui.press({ key: 'mr-12' })
-  expect((await ui.find({ type: 'Button', key: 'mr-12' }))?.props.label).toBe('☑ !12 Connexion · alice · PROJ-12')
-  await ui.press({ key: 'next' })
-  expect((await ui.find({ type: 'Text', text: 'Récapitulatif' }))?.text).toBe('Récapitulatif')
+  expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
   expect((await ui.find({ type: 'Text', text: /^Branche/ }))?.text).toBe('Branche : hotfix/3.12.1')
-  expect((await ui.find({ type: 'Text', text: /^MR/ }))?.text).toBe('MR : !12 Connexion')
+  expect((await ui.find({ type: 'Text', text: /^MR :/ }))?.text).toBe('MR : !12 Connexion')
   expect(await ui.find({ type: 'Text', text: /^Jira/ })).toBeUndefined()
   await ui.press({ key: 'launch' })
+  expect((await ui.find({ type: 'Text', text: /^Hotfix → production ·/ }))?.text).toBe('Hotfix → production · 3.12.1 · 1 MR')
   expect((await ui.find({ type: 'Text', text: /^Vérifier/ }))?.text).toBe('Vérifier main, develop, le tag et les droits · à faire')
+  expect(await labelOf(ui, 'execute')).toBe('Vérifier')
   await ui.press({ key: 'execute' })
   expect((await ui.find({ type: 'Text', text: /^Vérifier/ }))?.text).toBe('Vérifier main, develop, le tag et les droits · ✓')
   expect((await ui.find({ type: 'Text', text: /^Créer hotfix/ }))?.text).toBe('Créer hotfix/3.12.1 depuis main · à faire')
-  expect(w.lines).toContain('git fetch --prune --tags origin')
+  expect(await labelOf(ui, 'execute')).toBe('Créer la branche')
+  expect(w.lines).toContain(BRANCH_FETCH)
+  expect(w.lines).toContain(TAG_FETCH)
   const saved = w.store.get(storeKey(ROOT)) as Run
   expect(saved.steps[0]?.state).toBe('done')
   expect(saved.startedAt).toBe(Date.parse('2026-12-09T10:00:00Z'))
@@ -219,8 +288,57 @@ test('the MR list filters on a ticket, Lancer then Exécuter passes check to ✓
   await ui.unmount()
 })
 
+test('changing the path proposes its tag again and keeps the checked MRs still listed', async ($, on) => {
+  const w = world(on)
+  const ui = await open($)
+  await ui.select({ key: 'path', value: 'hotfix' })
+  await ui.press({ key: 'mr-12' })
+  await ui.press({ key: 'mr-13' })
+  await ui.input({ key: 'tag', text: '3.12.5', kind: 'change' })
+  w.gitlab[DEVELOP_MRS] = []
+  await ui.select({ key: 'path', value: 'release' })
+  expect(await tagOf(ui)).toBe('3.13.0')
+  expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
+  expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Branche/ }))?.text).toBe('Branche : release/3.13.0')
+  w.gitlab[DEVELOP_MRS] = GITLAB[DEVELOP_MRS]
+  await ui.select({ key: 'path', value: 'hotfix' })
+  expect(await tagOf(ui)).toBe('3.12.1')
+  expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
+  expect(await labelOf(ui, 'mr-13')).toBe('☐ !13 Export · bob · PROJ-13')
+  expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(1)
+  await ui.unmount()
+})
+
 const cfg = readConfig({})
 const planned = planRun('hotfix', '3.12.1', [MR12], cfg, null, 1)
+
+const doneUntil = (run: Run, id: string): Run => {
+  const at = run.steps.findIndex(step => step.id === id)
+  return { ...run, steps: run.steps.map((step, index) => ({ ...step, state: index < at ? ('done' as const) : step.state })) }
+}
+
+test('the steps come in groups, a group done folds into one line, with the step count', async ($, on) => {
+  const w = world(on, { [storeKey(ROOT)]: doneUntil(planned, 'mr:12') })
+  const ui = await open($)
+  expect((await ui.find({ type: 'Text', text: '✓ Préparation' }))?.text).toBe('✓ Préparation')
+  expect(await ui.find({ type: 'Text', text: /^Vérifier/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^MR$/ }))?.text).toBe('MR')
+  expect((await ui.find({ type: 'Text', text: 'Livraison' }))?.text).toBe('Livraison')
+  expect((await ui.find({ type: 'Text', text: /^Étape/ }))?.text).toBe('Étape 3 / 9')
+  expect(await labelOf(ui, 'execute')).toBe('Merger !12')
+  expect(w.lines.some(line => line.startsWith('git fetch'))).toBe(false)
+  await ui.unmount()
+})
+
+test('the step button names the action of the step', async ($, on) => {
+  world(on, { [storeKey(ROOT)]: doneUntil(planned, 'delete-branch') })
+  const ui = await open($)
+  expect((await ui.find({ type: 'Text', text: '✓ MR' }))?.text).toBe('✓ MR')
+  expect((await ui.find({ type: 'Text', text: /^Étape/ }))?.text).toBe('Étape 9 / 9')
+  expect(await labelOf(ui, 'execute')).toBe('Supprimer la branche')
+  await ui.unmount()
+})
 
 test('a saved run reopens on its failed step with Reprendre', async ($, on) => {
   const failed = setStep(setStep(planned, 'check', 'done'), 'branch', 'failed', 'push refusé')
@@ -248,33 +366,87 @@ test('Abandonner asks a second press, then forgets the saved run', async ($, on)
   await ui.press({ key: 'abandon' })
   expect(w.store.get(storeKey(ROOT))).toBeUndefined()
   expect(w.lines).toContain(`git worktree remove --force ${ROOT}/.git/ez-flow/3.12.1`)
-  expect((await ui.find({ type: 'Button', key: 'hotfix' }))?.props.label).toBe('Hotfix → production')
+  expect((await ui.find({ type: 'Select', key: 'path' }))?.props.label).toBe('Parcours')
+  expect(w.lines).toContain(BRANCH_FETCH)
   await ui.unmount()
 })
 
-test('glab missing: the install message and no active path', async ($, on) => {
+test('glab missing: the install message and no path to choose', async ($, on) => {
   const w = world(on, {}, { hasGlab: false })
   const ui = await open($)
   expect((await ui.find({ type: 'Text', text: /glab introuvable/ }))?.text).toBe(
     'glab introuvable : installez-le (https://gitlab.com/gitlab-org/cli), puis glab auth login',
   )
   expect(await ui.find({ type: 'Text', text: /Réglez/ })).toBeUndefined()
-  for (const key of ['hotfix', 'release', 'preprod']) {
-    expect((await ui.find({ type: 'Button', key }))?.props.dimColor).toBe(true)
-  }
-  await ui.press({ key: 'hotfix' })
+  expect(await ui.find({ type: 'Select', key: 'path' })).toBeUndefined()
   expect(w.lines.some(line => line.startsWith('git fetch'))).toBe(false)
   await ui.unmount()
 })
 
-test('a failed fetch is shown, a new press on the path tries again', async ($, on) => {
-  world(on, {}, { fetchFails: 1 })
+test('a failed fetch shows its cause past the SSH warning, Réessayer fetches again', async ($, on) => {
+  const w = world(on, {}, { fetchFails: 1 })
   const ui = await open($)
-  await ui.press({ key: 'hotfix' })
   expect((await ui.find({ type: 'Text', text: /unable to access/ }))?.text).toBe('fatal: unable to access origin')
-  expect((await ui.find({ type: 'Button', key: 'hotfix' }))?.props.dimColor).toBe(false)
-  await ui.press({ key: 'hotfix' })
-  expect((await ui.find({ type: 'Input', key: 'tag' }))?.props.value).toBe('3.12.1')
+  expect(await ui.find({ type: 'Text', text: /WARNING/ })).toBeUndefined()
+  expect(await isLaunchOff(ui)).toBe(true)
+  expect(await labelOf(ui, 'retry-fetch')).toBe('Réessayer')
+  await ui.select({ key: 'path', value: 'hotfix' })
+  expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(1)
+  await ui.press({ key: 'retry-fetch' })
+  expect(await ui.find({ type: 'Text', text: /unable to access/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'retry-fetch' })).toBeUndefined()
+  expect(await tagOf(ui)).toBe('3.12.1')
+  expect(await isLaunchOff(ui)).toBe(false)
+  expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('a failed MR list greys Lancer, Réessayer loads it again', async ($, on) => {
+  const w = world(on)
+  const mainMrs = 'api projects/42/merge_requests?state=opened&target_branch=main&per_page=100&page=1'
+  delete w.gitlab[mainMrs]
+  const ui = await open($)
+  expect((await ui.find({ type: 'Text', text: /^GitLab/ }))?.text).toBe('GitLab : HTTP 404')
+  expect(await isLaunchOff(ui)).toBe(true)
+  w.gitlab[mainMrs] = GITLAB[mainMrs]
+  await ui.press({ key: 'retry-mrs' })
+  expect(await ui.find({ type: 'Text', text: /^GitLab/ })).toBeUndefined()
+  expect(await labelOf(ui, 'mr-12')).toBe('☐ !12 Connexion · alice · PROJ-12')
+  expect(await isLaunchOff(ui)).toBe(false)
+  await ui.unmount()
+})
+
+test('while the opening fetch runs, Lancer is greyed and a tag typed is kept once it ends', async ($, on) => {
+  const { gate, release } = gated()
+  const w = world(on, {}, { gate })
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  const opening = $.command.run({ command: 'ez-flow', args: '' } as CommandRunInput)
+  await until(() => w.lines.includes(BRANCH_FETCH))
+  expect(w.lines.filter(line => line === BRANCH_FETCH).length).toBeGreaterThan(0)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await isLaunchOff(ui)).toBe(true)
+  await ui.input({ key: 'tag', text: '3.12.7', kind: 'change' })
+  release()
+  await opening
+  expect(await tagOf(ui)).toBe('3.12.7')
+  expect(await isLaunchOff(ui)).toBe(false)
+  await ui.unmount()
+})
+
+test('a path chosen while the form reloads after Abandonner is kept', async ($, on) => {
+  const { gate, release } = gated()
+  const w = world(on, { [storeKey(ROOT)]: planned })
+  const ui = await open($)
+  w.gate = gate
+  await ui.press({ key: 'abandon' })
+  const abandoning = ui.press({ key: 'abandon' })
+  await until(() => w.lines.includes(BRANCH_FETCH))
+  expect(w.lines.filter(line => line === BRANCH_FETCH).length).toBeGreaterThan(0)
+  await ui.select({ key: 'path', value: 'release' })
+  release()
+  await abandoning
+  expect((await ui.find({ type: 'Select', key: 'path' }))?.props.value).toBe('release')
+  expect(await tagOf(ui)).toBe('3.13.0')
   await ui.unmount()
 })
 
@@ -299,7 +471,7 @@ test('the end screen drafts the business changelog, Copier copies it', async ($,
   expect(w.copied).toEqual([cleanReply(BUSINESS)])
   await ui.press({ key: 'new-release' })
   expect(w.store.get(storeKey(ROOT))).toBeUndefined()
-  expect((await ui.find({ type: 'Button', key: 'hotfix' }))?.props.dimColor).toBe(false)
+  expect((await ui.find({ type: 'Select', key: 'path' }))?.props.label).toBe('Parcours')
   await ui.unmount()
 })
 
@@ -317,7 +489,7 @@ test('two quick presses on Exécuter run the step once', async ($, on) => {
   const w = world(on, { [storeKey(ROOT)]: planned })
   const ui = await open($)
   await Promise.all([ui.press({ key: 'execute' }), ui.press({ key: 'execute' })])
-  expect(w.lines.filter(line => line.startsWith('git fetch'))).toHaveLength(1)
+  expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(1)
   expect((await ui.find({ type: 'Text', text: /^Vérifier/ }))?.text).toBe('Vérifier main, develop, le tag et les droits · ✓')
   await ui.unmount()
 })

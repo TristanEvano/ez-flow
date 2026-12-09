@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
 
-import { cleanWorktree, detachAt, dropWorktree, isMergeResolved, mergeInto, prepareWorktree, pushHead, pushTag, tagHead, tags } from '../hooks/git'
+import { cleanWorktree, detachAt, dropWorktree, errorLine, fetchAll, isMergeResolved, mergeInto, prepareWorktree, pushHead, pushTag, tagHead, tags } from '../hooks/git'
 
 const ROOT = '/work/app'
 const WT = `${ROOT}/.git/ez-flow/3.12.1`
@@ -128,8 +128,8 @@ test('isMergeResolved waits for MERGE_HEAD to go and every file to be merged', a
 
 test('detachAt, pushHead, pushTag and tags: no local branch named', async () => {
   const { engine, calls } = world([
-    ['git tag --list --merged origin/main', ran('3.12.0\n')],
-    ['git tag --list', ran('3.12.0\n3.13.0-rc1\n')],
+    ['git for-each-ref --format=%(refname:strip=3) --merged origin/main refs/ez-flow/tags', ran('3.12.0\n')],
+    ['git for-each-ref --format=%(refname:strip=3) refs/ez-flow/tags', ran('3.12.0\n3.13.0-rc1\n')],
   ])
   expect(await detachAt(engine, WT, 'develop')).toEqual({ ok: true })
   expect(await pushHead(engine, WT, 'main')).toEqual({ ok: true })
@@ -144,4 +144,37 @@ test('detachAt, pushHead, pushTag and tags: no local branch named', async () => 
 test('a git that cannot start reads as a failure', async () => {
   const engine = { process: { run: async () => Promise.reject(new Error('spawn git ENOENT')) } } as unknown as EngineInterface
   expect(await pushHead(engine, WT, 'main')).toEqual({ ok: false, error: 'Error: spawn git ENOENT' })
+})
+
+const SSH_WARNING = [
+  '** WARNING: connection is not using a post-quantum key exchange algorithm.',
+  '** This session may be vulnerable to "store now, decrypt later" attacks.',
+]
+
+test('fetchAll fetches the branches without tags, then origin\'s tags into refs/ez-flow/tags', async () => {
+  const { engine, calls } = world([])
+  expect(await fetchAll(engine, ROOT)).toEqual({ ok: true })
+  expect(calls.map(call => call.line)).toEqual(['git fetch --prune --no-tags origin', 'git fetch --prune --no-tags origin +refs/tags/*:refs/ez-flow/tags/*'])
+  expect(calls.every(call => call.cwd === ROOT && call.timeoutMs === 120_000)).toBe(true)
+})
+
+test('fetchAll stops at a failed branch fetch, past the SSH warning to the fatal line', async () => {
+  const { engine, calls } = world([['git fetch --prune', ran('', 128, [...SSH_WARNING, "fatal: Impossible de lire le dépôt distant."].join('\n'))]])
+  expect(await fetchAll(engine, ROOT)).toEqual({ ok: false, error: 'fatal: Impossible de lire le dépôt distant.' })
+  expect(calls).toHaveLength(1)
+})
+
+test('tags never reads the local tags', async () => {
+  const { engine, calls } = world([])
+  await tags(engine, ROOT, 'main')
+  expect(calls.some(call => call.line.startsWith('git tag'))).toBe(false)
+})
+
+test('errorLine skips the warnings and takes the line that explains', () => {
+  const rejected = ' ! [rejeté]          3.12.0     -> 3.12.0  (écraserait l\'étiquette existante)'
+  expect(errorLine([...SSH_WARNING, 'Depuis gitlab.example.com:group/app', rejected].join('\n'))).toBe(rejected.trim())
+  expect(errorLine(['warning: redirecting to https://gitlab.example.com/group/app.git/', 'error: failed to push some refs'].join('\n'))).toBe('error: failed to push some refs')
+  expect(errorLine([...SSH_WARNING, 'Connection closed by remote host'].join('\n'))).toBe('Connection closed by remote host')
+  expect(errorLine(SSH_WARNING.join('\n'))).toBe(SSH_WARNING[0])
+  expect(errorLine('\n\n')).toBe('')
 })

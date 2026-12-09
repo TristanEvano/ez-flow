@@ -4,7 +4,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { Config } from './config'
 import type { Done } from './git'
-import { firstLine } from './git'
+import { errorLine } from './git'
 import type { Mr } from './mrs'
 import { canPush, isCandidate, toMr } from './mrs'
 
@@ -51,7 +51,7 @@ function object(out: string): Json | null {
 }
 
 function failed(run: Glab): Done {
-  return { ok: false, error: firstLine(run.err) || 'GitLab : échec' }
+  return { ok: false, error: errorLine(run.err) || 'GitLab : échec' }
 }
 
 async function send($: EngineInterface, root: string, method: string, path: string, body: Json): Promise<Glab> {
@@ -120,14 +120,14 @@ export async function candidates(
   for (const target of [config.mainBranch, config.developBranch]) {
     const path = `projects/${project}/merge_requests?state=opened&target_branch=${encodeURIComponent(target)}`
     const page = await list($, root, path)
-    if (page.err !== null) return { mrs: [], error: glabSetup(page.err, config.gitlabHost) ?? `GitLab : ${firstLine(page.err)}` }
+    if (page.err !== null) return { mrs: [], error: glabSetup(page.err, config.gitlabHost) ?? `GitLab : ${errorLine(page.err)}` }
     listed.push(...page.items)
   }
   const open = listed.filter(raw => raw.draft !== true && raw.work_in_progress !== true)
   const found = await reread($, root, project, open, config)
   const failures = found.filter(one => one.err !== null)
   const mrs = found.map(one => one.mr).filter((mr): mr is Mr => mr !== null)
-  const error = failures.length > 0 ? `${failures.length} MR non ${failures.length > 1 ? 'relues' : 'relue'} : ${firstLine(failures[0]?.err ?? '')}` : null
+  const error = failures.length > 0 ? `${failures.length} MR non ${failures.length > 1 ? 'relues' : 'relue'} : ${errorLine(failures[0]?.err ?? '')}` : null
   return { mrs, error }
 }
 
@@ -181,7 +181,7 @@ export async function createMr(
   const body = { source_branch: mr.source, target_branch: mr.target, title, description: mr.description }
   const run = await send($, root, 'POST', `projects/${project}/merge_requests`, body)
   const created = run.ok ? object(run.out) : null
-  if (created === null || typeof created.iid !== 'number') return { error: firstLine(run.err) || 'GitLab : MR non créée' }
+  if (created === null || typeof created.iid !== 'number') return { error: errorLine(run.err) || 'GitLab : MR non créée' }
   return { iid: created.iid, webUrl: typeof created.web_url === 'string' ? created.web_url : '' }
 }
 

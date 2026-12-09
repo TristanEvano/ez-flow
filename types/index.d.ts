@@ -51,25 +51,27 @@ export type Run = {
   startedAt: number
 }
 
-export type Screen = 'path' | 'tag' | 'mrs' | 'recap' | 'run'
-
-// The run being prepared, screen after screen, before Lancer.
+// The form before Lancer: each field recomputed from the ones above it.
 export type Draft = {
-  kind: Kind | null
+  kind: Kind
   preprod: Preprod | null
   tag: string
   tagError: string | null
   candidates: Mr[]
   chosen: number[]
   filter: string
-  loading: boolean
+  // The fetch of the branches and tags, made when the pane opens.
+  isFetching: boolean
+  fetchError: string | null
+  isLoadingMrs: boolean
+  mrError: string | null
+  // No repository, or glab missing or signed out: nothing can be chosen.
   setup: string | null
 }
 
 declare module 'claude-code' {
   interface PluginState {
     'ez-flow': {
-      screen: Screen
       draft: Draft
       current: Run | null
       busy: boolean

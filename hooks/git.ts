@@ -8,6 +8,10 @@ type Ran = { exitCode: number; stdout: string; stderr: string }
 
 const UNSAFE = /[\u0000-\u0008\u000B-\u001F\u007F]|\u001B\[[0-9;]*[A-Za-z]/g
 const LONG = 120_000
+// The mod's own copy of origin's tags: the user's tags are never fetched over.
+const TAGS = 'refs/ez-flow/tags'
+const WARNING = /^(\*\*|warning\s?:|avertissement\s?:)/i
+const CAUSE = /^(fatal|error|erreur)\s?:|^!\s*\[/i
 
 async function git($: EngineInterface, cwd: string, args: string[], timeoutMs = 20_000): Promise<Ran> {
   return $.process
@@ -15,13 +19,23 @@ async function git($: EngineInterface, cwd: string, args: string[], timeoutMs = 
     .catch(error => ({ exitCode: 1, stdout: '', stderr: String(error) }))
 }
 
-export function firstLine(value: string): string {
-  const line = value.replace(UNSAFE, '').trim().split('\n')[0] ?? ''
+function clip(line: string): string {
   return line.length > 200 ? `${line.slice(0, 199)}…` : line
 }
 
+export function firstLine(value: string): string {
+  return clip(value.replace(UNSAFE, '').trim().split('\n')[0] ?? '')
+}
+
+// The line that explains a git or glab failure: warnings skipped, a fatal:, error: or ! [rejected] line first.
+export function errorLine(value: string): string {
+  const all = lines(value.replace(UNSAFE, ''))
+  const told = all.filter(line => !WARNING.test(line))
+  return clip(told.find(line => CAUSE.test(line)) ?? told[0] ?? all[0] ?? '')
+}
+
 function done(run: Ran): Done {
-  return run.exitCode === 0 ? { ok: true } : { ok: false, error: firstLine(run.stderr) || `git : code ${run.exitCode}` }
+  return run.exitCode === 0 ? { ok: true } : { ok: false, error: errorLine(run.stderr) || `git : code ${run.exitCode}` }
 }
 
 function lines(value: string): string[] {
@@ -37,14 +51,18 @@ export async function repoRoot($: EngineInterface, cwd: string): Promise<string 
   return run.exitCode === 0 && root !== '' ? root : null
 }
 
+// Branches, then origin's tags into the mod's own refs: a local tag that differs from origin's never fails the fetch.
 export async function fetchAll($: EngineInterface, root: string): Promise<Done> {
-  return done(await git($, root, ['fetch', '--prune', '--tags', 'origin'], LONG))
+  const branches = done(await git($, root, ['fetch', '--prune', '--no-tags', 'origin'], LONG))
+  if (!branches.ok) return branches
+  return done(await git($, root, ['fetch', '--prune', '--no-tags', 'origin', `+refs/tags/*:${TAGS}/*`], LONG))
 }
 
-// Every tag, and those reachable from origin/<main>.
+// origin's tags as last fetched, and those reachable from origin/<main>.
 export async function tags($: EngineInterface, root: string, mainBranch: string): Promise<{ main: string[]; all: string[] }> {
-  const all = await git($, root, ['tag', '--list'])
-  const main = await git($, root, ['tag', '--list', '--merged', `origin/${mainBranch}`])
+  const list = ['for-each-ref', '--format=%(refname:strip=3)']
+  const all = await git($, root, [...list, TAGS])
+  const main = await git($, root, [...list, '--merged', `origin/${mainBranch}`, TAGS])
   return { main: lines(main.stdout), all: lines(all.stdout) }
 }
 
@@ -81,7 +99,7 @@ export async function prepareWorktree($: EngineInterface, root: string, tag: str
   if (entry?.isPrunable === false) return path
   if (entry?.isPrunable) await removeWorktree($, root, path)
   const added = await addWorktree($, root, path, mainBranch)
-  const error = firstLine(added.stderr) || 'git worktree add a échoué'
+  const error = errorLine(added.stderr) || 'git worktree add a échoué'
   if (added.exitCode !== 0) throw new Error(error.includes(path) ? error : `${error} (${path})`)
   return path
 }

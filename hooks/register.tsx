@@ -3,14 +3,14 @@ import type { Elements, EngineInterface, Register, RenderElement, UiPressArgumen
 
 import type { Config } from './config'
 import { isJiraOn, readConfig } from './config'
-import { fetchAll, firstLine, repoRoot, tags } from './git'
+import { errorLine, fetchAll, repoRoot, tags } from './git'
 import { candidates, glab, glabSetup, projectId } from './gitlab'
 import { detectJira } from './jira'
 import { matchesFilter } from './mrs'
 import { askConflictFix, dropRun, loadRun, runStep, saveRun, writeChangelog } from './run'
 import { isFinished, nextStep, planRun, setStep } from './steps'
 import { checkTag, parseTag, proposeTag, rcFor } from './version'
-import type { Draft, Kind, Mr, Run, Screen, Step, StepState } from '../types'
+import type { Draft, Kind, Mr, Run, Step, StepState } from '../types'
 
 const PANE = 'ez-flow'
 const TITLE = 'ez-flow'
@@ -29,19 +29,46 @@ const STATE_LABEL: Record<StepState, string> = {
 }
 const NO_PROJECT = 'Projet GitLab introuvable'
 const NO_REPO = "Dossier hors d'un dépôt git"
+const GROUPS = ['Préparation', 'MR', 'Livraison', 'Suivi']
+const GROUP_OF: Record<string, string> = {
+  check: 'Préparation',
+  branch: 'Préparation',
+  'preprod-branch': 'Préparation',
+  changelog: 'MR',
+  'branch-mr': 'MR',
+  'preprod-mr': 'MR',
+  'merge-main': 'Livraison',
+  tag: 'Livraison',
+  'merge-develop': 'Livraison',
+  'delete-branch': 'Livraison',
+  jira: 'Suivi',
+}
+const ACTION: Record<string, string> = {
+  check: 'Vérifier',
+  branch: 'Créer la branche',
+  'preprod-branch': 'Préparer la branche',
+  changelog: 'Valider le changelog',
+  'branch-mr': 'Créer la MR',
+  'preprod-mr': 'Compléter la MR',
+  tag: 'Poser le tag',
+  'delete-branch': 'Supprimer la branche',
+  jira: 'Passer les tickets',
+}
 const EMPTY: Draft = {
-  kind: null,
+  kind: 'hotfix',
   preprod: null,
   tag: '',
   tagError: null,
   candidates: [],
   chosen: [],
   filter: '',
-  loading: false,
+  isFetching: true,
+  fetchError: null,
+  isLoadingMrs: false,
+  mrError: null,
   setup: null,
 }
 
-const screen = atom({ plugin: 'ez-flow', key: 'screen' } as const, 'path')
 const draft = atom({ plugin: 'ez-flow', key: 'draft' } as const, EMPTY)
 const current = atom({ plugin: 'ez-flow', key: 'current' } as const, null)
 const busy = atom({ plugin: 'ez-flow', key: 'busy' } as const, false)
@@ -58,6 +85,8 @@ let root: string | null = null
 let known: { main: string[]; all: string[] } = { main: [], all: [] }
 // Taken before any await: two presses in a row never run two actions (the busy atom only draws).
 let isLocked = false
+// The latest MR list asked for: an older answer arriving after it is dropped.
+let mrLoads = 0
 
 async function rootOf($: EngineInterface): Promise<string | null> {
   if (root === null) root = await repoRoot($, cwd)
@@ -88,21 +117,24 @@ async function setDraft($: EngineInterface, patch: Partial<Draft>): Promise<void
   await update($, draft, value => ({ ...value, ...patch }))
 }
 
+// A new form on Hotfix → production: branches and tags fetched, its tag and MRs loaded, unless something blocks it.
 async function startOver($: EngineInterface, setup: string | null): Promise<void> {
   await update($, current, () => null)
   await update($, isAbandoning, () => false)
-  await update($, draft, () => ({ ...EMPTY, setup }))
-  await update($, screen, () => 'path')
+  await update($, draft, () => ({ ...EMPTY, setup, isFetching: setup === null }))
+  if (setup !== null) return
+  await refreshTags($)
+  await loadMrs($)
 }
 
 // glab missing, signed out or failing: what to do, null when it answers.
 async function glabProblem($: EngineInterface, repo: string): Promise<string | null> {
   const probe = await glab($, repo, ['repo', 'view', '-F', 'json'])
   if (probe.ok) return null
-  return glabSetup(probe.err, config.gitlabHost) ?? `GitLab : ${firstLine(probe.err) || 'échec'}`
+  return glabSetup(probe.err, config.gitlabHost) ?? `GitLab : ${errorLine(probe.err) || 'échec'}`
 }
 
-// Fills the pane once open: the saved run, else the first screen.
+// Fills the pane once open: the saved run, else the form.
 async function loadPane($: EngineInterface): Promise<void> {
   const repo = await rootOf($)
   if (repo === null) return startOver($, NO_REPO)
@@ -110,20 +142,60 @@ async function loadPane($: EngineInterface): Promise<void> {
   if (saved === null) return startOver($, await glabProblem($, repo))
   await update($, isAbandoning, () => false)
   await update($, current, () => saved)
-  await update($, screen, () => 'run')
 }
 
-async function choosePath($: EngineInterface, kind: Kind): Promise<void> {
+function isOffered(kind: Kind): boolean {
+  return kind !== 'preprod' || config.preprods.length > 0
+}
+
+// The tag proposed for the path, with its error.
+function proposal(kind: Kind): Partial<Draft> {
+  const tag = proposeTag(kind, known.main, known.all)
+  return { tag, tagError: checkTag(kind, tag, known.all) }
+}
+
+// The tag is still the one proposed from the tags known before (or none): nobody typed it.
+function isUntouched(value: Draft, before: { main: string[]; all: string[] }): boolean {
+  return value.tag === '' || value.tag === proposeTag(value.kind, before.main, before.all)
+}
+
+// Fetch then tags; once read, the tag is proposed again unless typed in the meantime.
+async function refreshTags($: EngineInterface): Promise<void> {
   const repo = await rootOf($)
   if (repo === null) return
-  await setDraft($, { loading: true, tagError: null })
+  await setDraft($, { isFetching: true, fetchError: null })
+  const before = known
   const fetched = await fetchAll($, repo)
-  if (!fetched.ok) return setDraft($, { loading: false, tagError: 'error' in fetched ? fetched.error : 'git fetch' })
-  known = await tags($, repo, config.mainBranch)
-  const preprod = kind === 'preprod' ? ((await read($, draft)).preprod ?? config.preprods[0] ?? null) : null
-  const tag = proposeTag(kind, known.main, known.all)
-  await setDraft($, { kind, preprod, tag, tagError: checkTag(kind, tag, known.all), loading: false })
-  await update($, screen, () => 'tag')
+  if (fetched.ok) known = await tags($, repo, config.mainBranch)
+  const fetchError = fetched.ok ? null : 'error' in fetched ? fetched.error : 'git fetch'
+  await update($, draft, value => {
+    const tag = fetched.ok && isUntouched(value, before) ? proposal(value.kind) : {}
+    return { ...value, isFetching: false, fetchError, ...tag }
+  })
+}
+
+async function retryFetch($: EngineInterface): Promise<void> {
+  if (!isLocked) await refreshTags($)
+}
+
+async function retryMrs($: EngineInterface): Promise<void> {
+  if (!isLocked) await loadMrs($)
+}
+
+async function choosePath($: EngineInterface, value: string): Promise<void> {
+  const kind = PATHS.find(path => path.kind === value)?.kind
+  const { setup, fetchError, preprod, kind: shown } = await read($, draft)
+  if (isLocked || kind === undefined || kind === shown || setup !== null || !isOffered(kind)) return
+  const picked = kind === 'preprod' ? (preprod ?? config.preprods[0] ?? null) : null
+  await setDraft($, { kind, preprod: picked, ...proposal(kind) })
+  if (fetchError !== null) await refreshTags($)
+  await loadMrs($)
+}
+
+async function choosePreprod($: EngineInterface, branch: string): Promise<void> {
+  const preprod = config.preprods.find(one => one.branch === branch) ?? null
+  if (isLocked || preprod === null) return
+  await setDraft($, { preprod, ...proposal('preprod') })
 }
 
 // In preprod, a plain X.Y.Z becomes its next release candidate.
@@ -132,12 +204,17 @@ function withRc(kind: Kind, value: string): string {
   return kind === 'preprod' && version !== null && version.rc === null ? rcFor(value, known.all) : value
 }
 
-// The text as typed; the error is the one the tag will have once Suivant adds its rc.
+// The text as typed; the error is the one the tag will have once its rc is added (Enter or Lancer).
 async function typeTag($: EngineInterface, value: string): Promise<void> {
   const { kind } = await read($, draft)
-  if (kind === null) return
   const tag = value.trim()
   await setDraft($, { tag, tagError: checkTag(kind, withRc(kind, tag), known.all) })
+}
+
+async function submitTag($: EngineInterface, value: string): Promise<void> {
+  const { kind } = await read($, draft)
+  const tag = withRc(kind, value.trim())
+  await setDraft($, { tag, tagError: checkTag(kind, tag, known.all) })
 }
 
 async function loadCandidates($: EngineInterface): Promise<{ mrs: Mr[]; error: string | null }> {
@@ -147,25 +224,20 @@ async function loadCandidates($: EngineInterface): Promise<{ mrs: Mr[]; error: s
   return candidates($, repo, project, config)
 }
 
-async function toMrs($: EngineInterface): Promise<void> {
-  const { tagError, kind, tag } = await read($, draft)
-  if (tagError !== null || kind === null) return
-  await setDraft($, { tag: withRc(kind, tag), loading: true, setup: null })
-  await update($, screen, () => 'mrs')
+// The MR list again; the MRs checked stay checked while they are still listed.
+async function loadMrs($: EngineInterface): Promise<void> {
+  const ask = ++mrLoads
+  await setDraft($, { isLoadingMrs: true, mrError: null })
   const found = await loadCandidates($)
+  await jiraConfig($)
+  if (ask !== mrLoads) return
   await update($, draft, value => ({
     ...value,
     candidates: found.mrs,
     chosen: value.chosen.filter(iid => found.mrs.some(mr => mr.iid === iid)),
-    setup: found.error,
-    loading: false,
+    mrError: found.error,
+    isLoadingMrs: false,
   }))
-}
-
-// Back a screen: the tag error stays on the tag screen, the MR list's error on the MR screen.
-async function backTo($: EngineInterface, shown: 'path' | 'tag'): Promise<void> {
-  await setDraft($, shown === 'path' ? { tagError: null } : { setup: null })
-  await update($, screen, () => shown)
 }
 
 async function toggleMr($: EngineInterface, iid: number): Promise<void> {
@@ -179,21 +251,21 @@ function chosenMrs(value: Draft): Mr[] {
   return value.candidates.filter(mr => value.chosen.includes(mr.iid))
 }
 
-async function toRecap($: EngineInterface): Promise<void> {
-  await jiraConfig($)
-  await update($, screen, () => 'recap')
+// Every field valid, nothing loading.
+function canLaunch(value: Draft): boolean {
+  const isReady = !value.isFetching && !value.isLoadingMrs && value.fetchError === null && value.mrError === null
+  return isReady && value.tagError === null && parseTag(withRc(value.kind, value.tag)) !== null
 }
 
 async function launch($: EngineInterface): Promise<void> {
   const value = await read($, draft)
   const repo = await rootOf($)
-  if (value.kind === null || repo === null) return
+  if (repo === null || !canLaunch(value) || (await read($, current)) !== null) return
   const cfg = await jiraConfig($)
-  const run = planRun(value.kind, value.tag, chosenMrs(value), cfg, value.preprod, await $.clock.now())
+  const run = planRun(value.kind, withRc(value.kind, value.tag), chosenMrs(value), cfg, value.preprod, await $.clock.now())
   await saveRun($, repo, run)
   await update($, current, () => run)
   await update($, draft, () => EMPTY)
-  await update($, screen, () => 'run')
 }
 
 // The current step: shown running while it runs, then with its outcome (runStep saves it).
@@ -223,16 +295,21 @@ async function fixConflict($: EngineInterface): Promise<void> {
   if (run !== null) await askConflictFix($, run, config)
 }
 
-// Forgets the saved run and removes its worktree, undoes nothing.
-async function forgetRun($: EngineInterface): Promise<void> {
+async function dropSaved($: EngineInterface): Promise<void> {
   const repo = await rootOf($)
   if (repo !== null) await dropRun($, repo, await read($, current))
+}
+
+// Forgets the saved run and removes its worktree (undoes nothing) under the lock; the form reloads outside it.
+async function forgetRun($: EngineInterface): Promise<void> {
+  if (isLocked) return
+  await guarded($, () => dropSaved($))
   await startOver($, null)
 }
 
 async function abandon($: EngineInterface): Promise<void> {
   if (isLocked) return
-  if (await read($, isAbandoning)) return guarded($, () => forgetRun($))
+  if (await read($, isAbandoning)) return forgetRun($)
   await update($, isAbandoning, () => true)
 }
 
@@ -252,40 +329,36 @@ function act($: EngineInterface, work: () => Promise<void>): () => Promise<void>
   return () => guarded($, work)
 }
 
-function drawPreprods($: EngineInterface, v: View): RenderElement | null {
-  const { Select } = v.els
-  if (config.preprods.length < 2) return null
-  const options = config.preprods.map(one => ({ value: one.branch }))
-  const value = v.draft.preprod?.branch ?? config.preprods[0]?.branch
-  const pick = (branch: string) => void setDraft($, { preprod: config.preprods.find(one => one.branch === branch) ?? null })
-  return <Select key="preprod" options={options} value={value} onSelect={pick} />
+function pathLabel(kind: Kind): string {
+  return PATHS.find(path => path.kind === kind)?.label ?? kind
 }
 
-function drawPath($: EngineInterface, v: View): RenderElement {
-  const { Box, Text } = v.els
-  const isOff = (kind: Kind) => v.draft.setup !== null || v.draft.loading || (kind === 'preprod' && config.preprods.length === 0)
+function drawPathField($: EngineInterface, v: View): RenderElement {
+  const { Box, Select, Text } = v.els
+  const options = PATHS.filter(path => isOffered(path.kind)).map(path => ({ value: path.kind, label: path.label }))
   return (
     <Box flexDirection="column">
-      {v.draft.setup !== null && <Text color="error">{v.draft.setup}</Text>}
-      {v.draft.tagError !== null && <Text color="error">{v.draft.tagError}</Text>}
-      {PATHS.map(path => button(v, path.kind, path.label, act($, () => choosePath($, path.kind)), isOff(path.kind)))}
-      {v.draft.setup === null && config.preprods.length === 0 && <Text dimColor>{PREPROD_HINT}</Text>}
-      {v.draft.setup === null && drawPreprods($, v)}
+      <Select key="path" label="Parcours" options={options} value={v.draft.kind} onSelect={value => void choosePath($, value)} />
+      {config.preprods.length === 0 && <Text dimColor>{PREPROD_HINT}</Text>}
+      {v.draft.isFetching && <Text dimColor>…</Text>}
+      {v.draft.fetchError !== null && <Text color="error">{v.draft.fetchError}</Text>}
+      {v.draft.fetchError !== null && button(v, 'retry-fetch', 'Réessayer', () => retryFetch($))}
     </Box>
   )
 }
 
-function drawTag($: EngineInterface, v: View): RenderElement {
+function drawPreprodField($: EngineInterface, v: View): RenderElement {
+  const options = config.preprods.map(one => ({ value: one.branch }))
+  const value = v.draft.preprod?.branch ?? config.preprods[0]?.branch
+  return <v.els.Select key="preprod" label="Preprod" options={options} value={value} onSelect={branch => void choosePreprod($, branch)} />
+}
+
+function drawTagField($: EngineInterface, v: View): RenderElement {
   const { Box, Input, Text } = v.els
-  const submit = (value: string) => void typeTag($, value).then(() => guarded($, () => toMrs($)))
   return (
     <Box flexDirection="column">
-      <Input key="tag" label="Tag" value={v.draft.tag} onInput={value => void typeTag($, value)} onSubmit={submit} />
+      <Input key="tag" label="Tag" value={v.draft.tag} onInput={value => void typeTag($, value)} onSubmit={value => void submitTag($, value)} />
       {v.draft.tagError !== null && <Text color="error">{v.draft.tagError}</Text>}
-      <Box flexDirection="row" gap={1}>
-        {button(v, 'back', 'Retour', () => backTo($, 'path'))}
-        {button(v, 'next', 'Suivant', act($, () => toMrs($)), v.draft.tagError !== null)}
-      </Box>
     </Box>
   )
 }
@@ -295,57 +368,65 @@ function mrLabel(mr: Mr, isChosen: boolean): string {
   return `${isChosen ? '☑' : '☐'} !${mr.iid} ${mr.title} · ${mr.author}${ticket}`
 }
 
-function drawMrs($: EngineInterface, v: View): RenderElement {
+function drawMrField($: EngineInterface, v: View): RenderElement {
   const { Box, Input, Text } = v.els
   const shown = v.draft.candidates.filter(mr => matchesFilter(mr, v.draft.filter))
-  const isEmpty = !v.draft.loading && v.draft.setup === null && v.draft.candidates.length === 0
+  const isEmpty = !v.draft.isLoadingMrs && v.draft.mrError === null && v.draft.candidates.length === 0
   const filter = (value: string) => void setDraft($, { filter: value })
   return (
     <Box flexDirection="column">
-      <Input key="filter" label="Filtrer" value={v.draft.filter} onInput={filter} onSubmit={filter} />
-      {v.draft.setup !== null && <Text color="error">{v.draft.setup}</Text>}
-      {v.draft.loading && <Text dimColor>…</Text>}
+      <Input key="filter" label="MR" placeholder="Filtrer" value={v.draft.filter} onInput={filter} onSubmit={filter} />
+      {v.draft.mrError !== null && <Text color="error">{v.draft.mrError}</Text>}
+      {v.draft.mrError !== null && button(v, 'retry-mrs', 'Réessayer', () => retryMrs($))}
+      {v.draft.isLoadingMrs && <Text dimColor>…</Text>}
       {isEmpty && <Text dimColor>Aucune MR approuvée et mergeable</Text>}
       {shown.map(mr => button(v, `mr-${mr.iid}`, mrLabel(mr, v.draft.chosen.includes(mr.iid)), () => toggleMr($, mr.iid)))}
-      <Box flexDirection="row" gap={1}>
-        {button(v, 'back', 'Retour', () => backTo($, 'tag'))}
-        {button(v, 'next', 'Suivant', act($, () => toRecap($)), v.draft.loading)}
-      </Box>
     </Box>
   )
 }
 
-function recapLines(value: Draft, kind: Kind): string[] {
+function summaryLines(value: Draft, kind: Kind): string[] {
+  if (kind === 'preprod' && value.preprod === null) return []
   const cfg = detected ?? config
-  const preview = planRun(kind, value.tag, chosenMrs(value), cfg, value.preprod, 0)
+  const preview = planRun(kind, withRc(kind, value.tag), chosenMrs(value), cfg, value.preprod, 0)
   const mrs = preview.mrs.map(mr => `MR : !${mr.iid} ${mr.title}`)
   const statuses = kind === 'preprod' ? cfg.preprodStatus : cfg.prodStatus
   const hasJira = preview.steps.some(one => one.id === 'jira')
   const label = value.preprod?.label ?? ''
   return [
-    `Parcours : ${PATHS.find(path => path.kind === kind)?.label ?? kind}`,
-    `Tag : ${value.tag}`,
     `Branche : ${preview.branch}`,
     ...(mrs.length > 0 ? mrs : ['MR : aucune']),
+    `Tag : ${preview.tag}`,
     ...(hasJira ? [`Jira : ${statuses.at(-1) ?? ''}`] : []),
     ...(kind === 'preprod' && label !== '' ? [`Label : ${label}`] : []),
   ]
 }
 
-function drawRecap($: EngineInterface, v: View): RenderElement {
+function drawSummary(v: View, kind: Kind): RenderElement {
   const { Box, Text } = v.els
-  const kind = v.draft.kind
-  if (kind === null) return drawPath($, v)
   return (
     <Box flexDirection="column">
-      <Text weight="semibold">Récapitulatif</Text>
-      {recapLines(v.draft, kind).map(line => (
+      <Text weight="semibold">Résumé</Text>
+      {summaryLines(v.draft, kind).map(line => (
         <Text>{line}</Text>
       ))}
-      <Box flexDirection="row" gap={1}>
-        {button(v, 'back', 'Retour', async () => update($, screen, () => 'mrs'))}
-        {button(v, 'launch', 'Lancer', act($, () => launch($)))}
-      </Box>
+    </Box>
+  )
+}
+
+// One screen: each field recomputed from the ones above it.
+function drawForm($: EngineInterface, v: View): RenderElement {
+  const { Box, Text } = v.els
+  const kind = v.draft.kind
+  if (v.draft.setup !== null) return <Text color="error">{v.draft.setup}</Text>
+  return (
+    <Box flexDirection="column" gap={1}>
+      {drawPathField($, v)}
+      {kind === 'preprod' && drawPreprodField($, v)}
+      {drawTagField($, v)}
+      {drawMrField($, v)}
+      {drawSummary(v, kind)}
+      {button(v, 'launch', 'Lancer', act($, () => launch($)), !canLaunch(v.draft))}
     </Box>
   )
 }
@@ -367,6 +448,14 @@ function drawChangelog($: EngineInterface, v: View, run: Run): RenderElement {
   )
 }
 
+// The current step's button names its action; Reprendre once it stopped.
+function actionLabel(step: Step): string {
+  if (step.id.startsWith('mr:')) return `Merger !${step.id.slice(3)}`
+  if (step.id === 'merge-main') return `Merger dans ${config.mainBranch}`
+  if (step.id === 'merge-develop') return `Merger dans ${config.developBranch}`
+  return ACTION[step.id] ?? 'Exécuter'
+}
+
 function drawActions($: EngineInterface, v: View, run: Run, step: Step): RenderElement {
   const { Box } = v.els
   const isStopped = step.state === 'failed' || step.state === 'conflict' || (step.state === 'running' && !v.isBusy)
@@ -374,7 +463,7 @@ function drawActions($: EngineInterface, v: View, run: Run, step: Step): RenderE
     <Box flexDirection="column">
       {step.id === 'changelog' && drawChangelog($, v, run)}
       <Box flexDirection="row" gap={1}>
-        {button(v, 'execute', isStopped ? 'Reprendre' : 'Exécuter', act($, () => execute($)))}
+        {button(v, 'execute', isStopped ? 'Reprendre' : actionLabel(step), act($, () => execute($)))}
         {step.state === 'conflict' && button(v, 'fix-conflict', '🤖 Corriger le conflit avec Claude', act($, () => fixConflict($)))}
       </Box>
     </Box>
@@ -385,22 +474,41 @@ function drawStep($: EngineInterface, v: View, run: Run, step: Step, isCurrent: 
   const { Box, Text } = v.els
   return (
     <Box flexDirection="column">
-      <Text weight={isCurrent ? 'semibold' : 'regular'}>
-        {step.label} · {STATE_LABEL[step.state]}
-      </Text>
+      <Text weight={isCurrent ? 'semibold' : 'regular'}>{`${step.label} · ${STATE_LABEL[step.state]}`}</Text>
       {step.detail !== null && <Text dimColor>{step.detail}</Text>}
       {isCurrent && drawActions($, v, run, step)}
     </Box>
   )
 }
 
-function drawRun($: EngineInterface, v: View, run: Run): RenderElement {
-  const { Box } = v.els
-  if (isFinished(run)) return drawEnd($, v, run)
-  const step = nextStep(run)
+function groupOf(step: Step): string {
+  return step.id.startsWith('mr:') ? 'MR' : (GROUP_OF[step.id] ?? 'Suivi')
+}
+
+// A group done folds into one ✓ line.
+function drawGroup($: EngineInterface, v: View, run: Run, name: string, current: Step | null): RenderElement | null {
+  const { Box, Text } = v.els
+  const steps = run.steps.filter(one => groupOf(one) === name)
+  if (steps.length === 0) return null
+  if (steps.every(one => one.state === 'done')) return <Text color="success">{`✓ ${name}`}</Text>
   return (
     <Box flexDirection="column">
-      {run.steps.map(one => drawStep($, v, run, one, one.id === step?.id))}
+      <Text weight="semibold">{name}</Text>
+      {steps.map(one => drawStep($, v, run, one, one.id === current?.id))}
+    </Box>
+  )
+}
+
+function drawRun($: EngineInterface, v: View, run: Run): RenderElement {
+  const { Box, Text } = v.els
+  if (isFinished(run)) return drawEnd($, v, run)
+  const step = nextStep(run)
+  const at = run.steps.findIndex(one => one.id === step?.id) + 1
+  return (
+    <Box flexDirection="column" gap={1}>
+      <Text dimColor>{`${pathLabel(run.kind)} · ${run.tag} · ${run.mrs.length} MR`}</Text>
+      <Text>{`Étape ${at} / ${run.steps.length}`}</Text>
+      {GROUPS.map(name => drawGroup($, v, run, name, step))}
       {button(v, 'abandon', v.isAbandoning ? 'Abandonner ?' : 'Abandonner', () => abandon($))}
     </Box>
   )
@@ -438,17 +546,13 @@ function drawEnd($: EngineInterface, v: View, run: Run): RenderElement {
       ))}
       {run.mrUrl !== null && <Link href={run.mrUrl}>{run.mrUrl}</Link>}
       {drawBusiness($, v, run)}
-      {button(v, 'new-release', 'Nouvelle release', act($, () => forgetRun($)))}
+      {button(v, 'new-release', 'Nouvelle release', () => forgetRun($))}
     </Box>
   )
 }
 
-function drawScreen($: EngineInterface, v: View, shown: Screen): RenderElement {
-  if (shown === 'tag') return drawTag($, v)
-  if (shown === 'mrs') return drawMrs($, v)
-  if (shown === 'recap') return drawRecap($, v)
-  if (shown === 'run' && v.run !== null) return drawRun($, v, v.run)
-  return drawPath($, v)
+function drawPane($: EngineInterface, v: View): RenderElement {
+  return v.run === null ? drawForm($, v) : drawRun($, v, v.run)
 }
 
 export const register: Register = (on, options) => {
@@ -462,7 +566,7 @@ export const register: Register = (on, options) => {
     root = null
     await update($, busy, () => false)
     await update($, isAbandoning, () => false)
-    await setDraft($, { loading: false })
+    await update($, draft, () => EMPTY)
     await $.command.register({ name: 'ez-flow', description: 'Guide un hotfix ou une release gitflow, étape par étape' })
     return started
   })
@@ -493,6 +597,6 @@ export const register: Register = (on, options) => {
       isBusy: await read($, busy),
       isAbandoning: await read($, isAbandoning),
     }
-    return drawScreen($, v, await read($, screen))
+    return drawPane($, v)
   })
 }

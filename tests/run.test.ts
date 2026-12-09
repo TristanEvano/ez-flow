@@ -78,7 +78,7 @@ function world(conflictOn: string[] = []) {
     if (line.startsWith('rev-parse --verify --quiet refs/tags/')) return localTag(line.slice(37, -'^{commit}'.length))
     if (line.startsWith('rev-parse --verify --quiet ') && line.endsWith('^{commit}')) return commit(line.slice(27, -9))
     if (line === 'diff --name-only --diff-filter=U') return ran(s.unmerged.join('\n'))
-    if (line.startsWith('tag --list')) return ran(s.tags.join('\n'))
+    if (line.startsWith('for-each-ref')) return ran(s.tags.join('\n'))
     if (line.startsWith('checkout --detach --end-of-options origin/')) s.head = line.slice(42)
     if (line.startsWith('push origin HEAD:refs/heads/')) pushed(line.slice(28))
     if (line.startsWith('merge ') && conflictOn.some(source => line.endsWith(source))) return conflict()
@@ -374,6 +374,13 @@ test('a check that finds what is missing', async () => {
   s.tags.push('3.12.1')
   const run = await runStep(engine, ROOT, hotfix(), cfg)
   expect(nextStep(run)).toMatchObject({ id: 'check', state: 'failed', detail: 'origin/develop introuvable ; Ce tag existe déjà' })
+})
+
+test('a check that finds the tag left in the clone, absent from origin', async () => {
+  const { engine, s } = world()
+  s.localTags['3.12.1'] = 'def456'
+  const run = await runStep(engine, ROOT, hotfix(), cfg)
+  expect(nextStep(run)).toMatchObject({ id: 'check', state: 'failed', detail: 'Le tag 3.12.1 existe en local, pas sur origin : supprimez-le (git tag -d 3.12.1)' })
 })
 
 test('readTemplate picks Default.md, else the option, else nothing', async () => {

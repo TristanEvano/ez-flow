@@ -53,15 +53,17 @@ Les états Jira sont des noms de statut. Un ticket n'est jamais reculé : un tic
 
 ## Utilisation
 
-`/ez-flow` ouvre le panneau (il ne s'ouvre pas seul) :
+`/ez-flow` ouvre le panneau (il ne s'ouvre pas seul) sur un formulaire d'un seul écran, chaque champ recalculé
+d'après ceux du dessus :
 
-1. **Parcours** : hotfix, release ou preprod.
-2. **Tag** : proposé d'après les tags du dépôt (patch pour un hotfix, mineure pour une release, `-rcN` en preprod),
-   modifiable ; un tag déjà existant est refusé.
+1. **Parcours** : hotfix (présélectionné), release ou preprod ; **Preprod** : la branche de preprod, en preprod seulement.
+2. **Tag** : proposé d'après les tags d'`origin` (patch pour un hotfix, mineure pour une release, `-rcN` en preprod),
+   reproposé à chaque changement de parcours, modifiable ; un tag déjà existant est refusé.
 3. **MR** : les MR ouvertes, approuvées et mergeables qui visent `main` ou `develop`, à cocher (filtre par titre,
    branche ou ticket). Les MR venant d'un fork ne sont pas proposées.
-4. **Récapitulatif**, puis **Lancer**.
-5. **Étapes** : chaque étape s'exécute sur **Exécuter** et affiche son résultat. Une étape en échec se relance avec
+4. **Résumé**, puis **Lancer** (grisé tant qu'un champ est en erreur ou en chargement).
+5. **Étapes**, regroupées (Préparation, MR, Livraison, Suivi) avec un compteur : le bouton de l'étape courante porte
+   son action (**Créer la branche**, **Merger !15**, **Poser le tag**…). Une étape en échec se relance avec
    **Reprendre**.
 
 Étapes d'un hotfix ou d'une release vers la production : vérifier `main`, `develop`, le tag et les droits de push ;
@@ -80,8 +82,9 @@ Claude, puis **Copier**).
 
 Tout se passe dans un worktree temporaire placé sous `.git/ez-flow/<tag>`, en HEAD détaché : le mod ne crée, ne
 modifie ni ne supprime aucune branche locale, et pousse chaque étape vers la branche distante par une refspec
-explicite. Depuis votre copie, il ne fait que `fetch`, des lectures (`tag --list`, `rev-parse`, `show`) et
-l'ajout ou le retrait du worktree.
+explicite. Depuis votre copie, il ne fait que `fetch` (branches sans tags, puis les tags d'`origin` copiés sous
+`refs/ez-flow/tags/` : vos tags locaux ne sont jamais écrasés), des lectures (`for-each-ref`, `rev-parse`, `show`)
+et l'ajout ou le retrait du worktree.
 
 ### Changelogs
 

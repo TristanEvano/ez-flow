@@ -1,0 +1,79 @@
+{
+  "name": "ez-flow",
+  "version": "1.0.0",
+  "description": "ez-flow: a pane that walks a gitflow hotfix or release through its steps (tag, merges, MRs, Jira tickets, changelogs), each step run on a button press.",
+  "types": "./types/index.d.ts",
+  "license": "MIT",
+  "userConfig": {
+    "gitlabHost": {
+      "type": "string",
+      "title": "Hôte GitLab",
+      "description": "Hôte GitLab du dépôt (ex. gitlab.example.com). Vide : celui que glab utilise pour le dépôt. glab doit y être connecté : glab auth login --hostname <hôte>.",
+      "default": ""
+    },
+    "mainBranch": {
+      "type": "string",
+      "title": "Branche de production",
+      "description": "Branche qui reçoit les hotfix et les releases (ex. main).",
+      "default": "main"
+    },
+    "developBranch": {
+      "type": "string",
+      "title": "Branche de développement",
+      "description": "Branche d'intégration d'où partent les releases (ex. develop).",
+      "default": "develop"
+    },
+    "hotfixPrefix": {
+      "type": "string",
+      "title": "Préfixe des branches de hotfix",
+      "description": "Préfixe placé devant le tag dans le nom de la branche de hotfix (ex. hotfix/ donne hotfix/1.2.3).",
+      "default": "hotfix/"
+    },
+    "releasePrefix": {
+      "type": "string",
+      "title": "Préfixe des branches de release",
+      "description": "Préfixe placé devant le tag dans le nom de la branche de release (ex. release/ donne release/1.3.0).",
+      "default": "release/"
+    },
+    "preprods": {
+      "type": "string",
+      "title": "Branches de preprod",
+      "description": "Branches de preprod et leur libellé, « branche=libellé » séparés par des virgules (ex. feature/deploy-preprod=In testing - Preprod 1, feature/deploy-preprod-2=In testing - Preprod 2). Vide : parcours « Release → preprod » désactivé.",
+      "default": ""
+    },
+    "mrTemplate": {
+      "type": "string",
+      "title": "Modèle de description des MR",
+      "description": "Chemin, dans le dépôt, du modèle de description des MR. Vide : le modèle de .gitlab/merge_request_templates/ s'il existe.",
+      "default": ""
+    },
+    "atlassianServer": {
+      "type": "string",
+      "title": "Serveur MCP Atlassian",
+      "description": "Nom ou identifiant exact du connecteur Atlassian, tel que /mcp l'affiche (pour un connecteur claude.ai : la partie entre mcp__ et __ des noms d'outils). Vide : le premier connecteur connecté qui expose Jira.",
+      "default": ""
+    },
+    "jiraSite": {
+      "type": "string",
+      "title": "Site Jira",
+      "description": "Hôte du site Jira Cloud (ex. example.atlassian.net). Vide : le premier site Jira du connecteur.",
+      "default": ""
+    },
+    "prodStatus": {
+      "type": "string",
+      "title": "État Jira après production",
+      "description": "État, ou suite d'états séparés par « > », que prennent les tickets livrés en production (ex. Terminé).",
+      "default": "Terminé"
+    },
+    "preprodStatus": {
+      "type": "string",
+      "title": "État Jira après preprod",
+      "description": "État, ou suite d'états séparés par « > », que prennent les tickets livrés en preprod (ex. A recetter).",
+      "default": "A recetter"
+    }
+  },
+  "author": {
+    "name": "TristanEvano",
+    "url": "https://github.com/TristanEvano"
+  }
+}

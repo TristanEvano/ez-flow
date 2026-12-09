@@ -1,0 +1,80 @@
+// The mod's state types: the panel's atoms. Self-contained (the loader refuses imports here): Kind, Preprod, Mr and Run
+// repeat hooks/version.ts, config.ts, mrs.ts and steps.ts, which tsc holds to these shapes where register.tsx passes them on.
+
+export type Kind = 'hotfix' | 'release' | 'preprod'
+
+export type Preprod = { branch: string; label: string }
+
+export type Mr = {
+  iid: number
+  title: string
+  description: string
+  sourceBranch: string
+  targetBranch: string
+  webUrl: string
+  author: string
+  ticket: string | null
+}
+
+export type StepState = 'todo' | 'running' | 'done' | 'failed' | 'conflict'
+
+export type StepId =
+  | 'check'
+  | 'branch'
+  | 'preprod-branch'
+  | `mr:${number}`
+  | 'changelog'
+  | 'branch-mr'
+  | 'preprod-mr'
+  | 'merge-main'
+  | 'tag'
+  | 'merge-develop'
+  | 'delete-branch'
+  | 'jira'
+
+export type Step = { id: StepId; label: string; state: StepState; detail: string | null }
+
+export type Run = {
+  kind: Kind
+  tag: string
+  branch: string
+  preprod: Preprod | null
+  mrs: Mr[]
+  steps: Step[]
+  technical: string | null
+  business: string | null
+  // Why Claude did not write the business changelog (end screen); absent from runs saved before it.
+  businessError?: string | null
+  mrUrl: string | null
+  worktree: string | null
+  moved: Array<{ key: string; from: string; to: string | null }>
+  startedAt: number
+}
+
+export type Screen = 'path' | 'tag' | 'mrs' | 'recap' | 'run'
+
+// The run being prepared, screen after screen, before Lancer.
+export type Draft = {
+  kind: Kind | null
+  preprod: Preprod | null
+  tag: string
+  tagError: string | null
+  candidates: Mr[]
+  chosen: number[]
+  filter: string
+  loading: boolean
+  setup: string | null
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'ez-flow': {
+      screen: Screen
+      draft: Draft
+      current: Run | null
+      busy: boolean
+      // Abandonner pressed once: the second press confirms.
+      isAbandoning: boolean
+    }
+  }
+}

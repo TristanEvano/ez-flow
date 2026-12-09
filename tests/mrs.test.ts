@@ -1,0 +1,78 @@
+import { expect, test } from 'claude-code/testing'
+
+import { readConfig } from '../hooks/config'
+import { canPush, isCandidate, matchesFilter, ticketOf, toMr } from '../hooks/mrs'
+
+test('ticket found in branch, title, [#KEY], description', () => {
+  expect(ticketOf({ sourceBranch: 'feature/PROJ-12-login', title: 'x', description: '' })).toBe('PROJ-12')
+  expect(ticketOf({ sourceBranch: 'fix', title: 'PROJ-7 : fix', description: '' })).toBe('PROJ-7')
+  expect(ticketOf({ sourceBranch: 'fix', title: 'fix', description: 'voir UTF-8 [#PROJ-3] et PROJ-4' })).toBe('PROJ-3')
+  expect(ticketOf({ sourceBranch: 'fix', title: 'fix', description: 'voir PROJ-4' })).toBe('PROJ-4')
+  expect(ticketOf({ sourceBranch: 'fix', title: 'fix', description: 'rien' })).toBeNull()
+})
+
+test('MR read from the GitLab API', () => {
+  const raw = {
+    iid: 12,
+    title: 'Connexion',
+    description: null,
+    source_branch: 'feature/PROJ-12-login',
+    target_branch: 'develop',
+    web_url: 'https://gitlab.example.com/group/app/-/merge_requests/12',
+    author: { username: 'alice' },
+  }
+  expect(toMr(raw)).toEqual({
+    iid: 12,
+    title: 'Connexion',
+    description: '',
+    sourceBranch: 'feature/PROJ-12-login',
+    targetBranch: 'develop',
+    webUrl: 'https://gitlab.example.com/group/app/-/merge_requests/12',
+    author: 'alice',
+    ticket: 'PROJ-12',
+  })
+  expect(toMr({ ...raw, description: 'a\r\nb\rc' })?.description).toBe('a\nb\nc')
+  expect(toMr(null)).toBeNull()
+  expect(toMr({ ...raw, iid: '12' })).toBeNull()
+  expect(toMr({ ...raw, source_branch: undefined })).toBeNull()
+})
+
+test('candidates', () => {
+  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'develop' }
+  expect(isCandidate(ok, true, readConfig({}))).toBe(true)
+  expect(isCandidate({ ...ok, target_branch: 'main' }, true, readConfig({}))).toBe(true)
+  expect(isCandidate(ok, false, readConfig({}))).toBe(false)
+  expect(isCandidate({ ...ok, state: 'merged' }, true, readConfig({}))).toBe(false)
+  expect(isCandidate({ ...ok, detailed_merge_status: 'conflict' }, true, readConfig({}))).toBe(false)
+  expect(isCandidate({ ...ok, draft: true }, true, readConfig({}))).toBe(false)
+  expect(isCandidate({ ...ok, target_branch: 'feature/x' }, true, readConfig({}))).toBe(false)
+})
+
+test('filter', () => {
+  const mr = {
+    iid: 12,
+    title: 'Connexion par lien magique',
+    description: '',
+    sourceBranch: 'feature/PROJ-12-login',
+    targetBranch: 'develop',
+    webUrl: '',
+    author: 'Hélène',
+    ticket: 'PROJ-12',
+  }
+  expect(matchesFilter(mr, '')).toBe(true)
+  expect(matchesFilter(mr, '!12')).toBe(true)
+  expect(matchesFilter(mr, 'MAGIQUE')).toBe(true)
+  expect(matchesFilter(mr, 'login')).toBe(true)
+  expect(matchesFilter(mr, 'helene')).toBe(true)
+  expect(matchesFilter(mr, 'proj-12')).toBe(true)
+  expect(matchesFilter(mr, 'paiement')).toBe(false)
+})
+
+test('push rights', () => {
+  expect(canPush(30, null)).toBe(true)
+  expect(canPush(20, null)).toBe(false)
+  expect(canPush(30, [40])).toBe(false)
+  expect(canPush(40, [40])).toBe(true)
+  expect(canPush(40, [0])).toBe(false)
+  expect(canPush(30, [0, 30])).toBe(true)
+})

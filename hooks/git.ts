@@ -1,0 +1,144 @@
+// git commands: read from the user's folder (fetch, tags, worktrees), merges and pushes in the run's worktree.
+
+import type { EngineInterface } from 'claude-code'
+
+export type Done = { ok: true } | { ok: false; error: string } | { ok: false; conflict: string[] }
+
+type Ran = { exitCode: number; stdout: string; stderr: string }
+
+const UNSAFE = /[\u0000-\u0008\u000B-\u001F\u007F]|\u001B\[[0-9;]*[A-Za-z]/g
+const LONG = 120_000
+
+async function git($: EngineInterface, cwd: string, args: string[], timeoutMs = 20_000): Promise<Ran> {
+  return $.process
+    .run(['git', ...args], { cwd, timeoutMs })
+    .catch(error => ({ exitCode: 1, stdout: '', stderr: String(error) }))
+}
+
+export function firstLine(value: string): string {
+  const line = value.replace(UNSAFE, '').trim().split('\n')[0] ?? ''
+  return line.length > 200 ? `${line.slice(0, 199)}…` : line
+}
+
+function done(run: Ran): Done {
+  return run.exitCode === 0 ? { ok: true } : { ok: false, error: firstLine(run.stderr) || `git : code ${run.exitCode}` }
+}
+
+function lines(value: string): string[] {
+  return value
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line !== '')
+}
+
+export async function repoRoot($: EngineInterface, cwd: string): Promise<string | null> {
+  const run = await git($, cwd, ['rev-parse', '--show-toplevel'], 5_000)
+  const root = run.stdout.trim()
+  return run.exitCode === 0 && root !== '' ? root : null
+}
+
+export async function fetchAll($: EngineInterface, root: string): Promise<Done> {
+  return done(await git($, root, ['fetch', '--prune', '--tags', 'origin'], LONG))
+}
+
+// Every tag, and those reachable from origin/<main>.
+export async function tags($: EngineInterface, root: string, mainBranch: string): Promise<{ main: string[]; all: string[] }> {
+  const all = await git($, root, ['tag', '--list'])
+  const main = await git($, root, ['tag', '--list', '--merged', `origin/${mainBranch}`])
+  return { main: lines(main.stdout), all: lines(all.stdout) }
+}
+
+// origin/<branch> is known locally.
+export async function isUpToDate($: EngineInterface, root: string, branch: string): Promise<boolean> {
+  const run = await git($, root, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`])
+  return run.exitCode === 0
+}
+
+async function worktreePath($: EngineInterface, root: string, tag: string): Promise<string> {
+  const run = await git($, root, ['rev-parse', '--git-common-dir'])
+  const common = run.stdout.trim() || '.git'
+  const absolute = common.startsWith('/') ? common : `${root}/${common}`
+  return `${absolute}/ez-flow/${tag}`
+}
+
+// Our entry in `git worktree list --porcelain`: null if not listed, else whether git marks it prunable.
+function entryOf(porcelain: string, path: string): { isPrunable: boolean } | null {
+  const entry = porcelain.split('\n\n').map(lines).find(block => block[0] === `worktree ${path}`)
+  return entry ? { isPrunable: entry.some(line => line.startsWith('prunable')) } : null
+}
+
+async function addWorktree($: EngineInterface, root: string, path: string, mainBranch: string): Promise<Ran> {
+  const args = ['worktree', 'add', '--detach', path, `origin/${mainBranch}`]
+  const added = await git($, root, args, LONG)
+  if (added.exitCode === 0 || !/already registered/i.test(added.stderr)) return added
+  return git($, root, ['worktree', 'add', '-f', '--detach', path, `origin/${mainBranch}`], LONG)
+}
+
+// <git-common-dir>/ez-flow/<tag>, detached on origin/<main>; one left by an earlier run is reused, or replaced if prunable.
+export async function prepareWorktree($: EngineInterface, root: string, tag: string, mainBranch: string): Promise<string> {
+  const path = await worktreePath($, root, tag)
+  const entry = entryOf((await git($, root, ['worktree', 'list', '--porcelain'])).stdout, path)
+  if (entry?.isPrunable === false) return path
+  if (entry?.isPrunable) await removeWorktree($, root, path)
+  const added = await addWorktree($, root, path, mainBranch)
+  const error = firstLine(added.stderr) || 'git worktree add a échoué'
+  if (added.exitCode !== 0) throw new Error(error.includes(path) ? error : `${error} (${path})`)
+  return path
+}
+
+export async function removeWorktree($: EngineInterface, root: string, path: string): Promise<void> {
+  await git($, root, ['worktree', 'remove', '--force', path])
+}
+
+// The run's worktree removed, wherever it is (temporary: nothing is undone on the repository).
+export async function dropWorktree($: EngineInterface, root: string, tag: string): Promise<void> {
+  await removeWorktree($, root, await worktreePath($, root, tag))
+}
+
+// HEAD detached on origin/<branch>: no local branch is ever created, moved or left.
+export async function detachAt($: EngineInterface, wt: string, branch: string): Promise<Done> {
+  return done(await git($, wt, ['checkout', '--detach', '--end-of-options', `origin/${branch}`]))
+}
+
+// A worktree left by an earlier try: its merge given up (nothing to give up is fine), its files back to HEAD.
+export async function cleanWorktree($: EngineInterface, wt: string): Promise<Done> {
+  await git($, wt, ['merge', '--abort'])
+  return done(await git($, wt, ['reset', '--hard']))
+}
+
+// origin/<source> merged on HEAD, the message naming the target since HEAD is detached.
+export async function mergeInto($: EngineInterface, wt: string, source: string, target: string): Promise<Done> {
+  const remote = await git($, wt, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${source}`])
+  if (remote.exitCode !== 0) return { ok: false, error: `origin/${source} introuvable` }
+  const message = `Merge branch '${source}' into '${target}'`
+  const merged = await git($, wt, ['merge', '--no-ff', '-m', message, '--end-of-options', `origin/${source}`], LONG)
+  if (merged.exitCode === 0) return { ok: true }
+  const conflict = await unmerged($, wt)
+  return conflict.length > 0 ? { ok: false, conflict } : done(merged)
+}
+
+async function unmerged($: EngineInterface, wt: string): Promise<string[]> {
+  return lines((await git($, wt, ['diff', '--name-only', '--diff-filter=U'])).stdout)
+}
+
+export async function isMergeResolved($: EngineInterface, wt: string): Promise<boolean> {
+  const mergeHead = await git($, wt, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])
+  return mergeHead.exitCode !== 0 && (await unmerged($, wt)).length === 0
+}
+
+// HEAD pushed onto origin/<branch> by an explicit refspec.
+export async function pushHead($: EngineInterface, wt: string, branch: string): Promise<Done> {
+  return done(await git($, wt, ['push', 'origin', `HEAD:refs/heads/${branch}`], LONG))
+}
+
+export async function pushTag($: EngineInterface, wt: string, tag: string): Promise<Done> {
+  return done(await git($, wt, ['push', 'origin', `refs/tags/${tag}`], LONG))
+}
+
+export async function tagHead($: EngineInterface, wt: string, tag: string): Promise<Done> {
+  return done(await git($, wt, ['tag', '-a', '-m', tag, '--end-of-options', tag]))
+}
+
+export async function head($: EngineInterface, wt: string): Promise<string> {
+  return (await git($, wt, ['rev-parse', 'HEAD'])).stdout.trim()
+}

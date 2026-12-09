@@ -436,7 +436,7 @@ function drawMrField($: EngineInterface, v: View): RenderElement {
       {v.draft.mrError !== null && button(v, 'retry-mrs', 'Réessayer', () => retryMrs($))}
       {v.draft.isLoadingMrs && <Text dimColor>…</Text>}
       {isEmpty && <Text dimColor>Aucune MR approuvée et mergeable</Text>}
-      <Box flexDirection="column" gap={1}>
+      <Box flexDirection="column" gap={1} marginTop={1}>
         {shown.map(mr => drawMrRow($, v, mr))}
       </Box>
     </Box>

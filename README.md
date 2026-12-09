@@ -97,7 +97,8 @@ rédaction.
 
 Un merge en conflit arrête l'étape et liste les fichiers. **🤖 Corriger le conflit avec Claude** lui demande, dans la
 conversation, de résoudre le conflit dans le worktree et de commiter le merge, sans rien pousser. **Reprendre** ne
-continue que si le merge a bien été commité.
+continue que si le merge a bien été commité. Si le push qui suit est refusé (`origin` a avancé), **Reprendre** relit
+la branche et refait le merge, conflit compris.
 
 ### Reprise
 
@@ -119,6 +120,8 @@ s'en sert.
   exact.
 - Chaque merge et la pose du tag relisent d'abord leurs branches sur `origin` : un push d'un tiers arrivé juste après
   fait refuser le push de l'étape, que **Reprendre** rejoue sur l'état à jour.
+- Une branche supprimée d'`origin` (par exemple la branche du parcours, mergée dans GitLab avec « Delete source
+  branch ») n'est pas relue : sa dernière ref connue sert ; sans elle, l'étape demande de la recréer ou d'abandonner.
 - Une MR qui a changé depuis le lancement (nouveau commit, fermée, repassée en brouillon ou plus approuvée) arrête son
   étape ; un nouveau commit est mergé à l'appui suivant, une fois la MR vérifiée.
 - Un tag abandonné ne se relance pas tant que sa branche existe sur `origin` ; au second appui sur **Abandonner**, un

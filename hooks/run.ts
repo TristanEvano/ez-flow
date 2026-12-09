@@ -20,6 +20,7 @@ import {
   isIn,
   isMergeResolved,
   isUpToDate,
+  mergedAt,
   mergeInto,
   prepareWorktree,
   pushHead,
@@ -32,6 +33,7 @@ import {
 import { addLabel, createMr, deleteBranch, findMr, glab, projectId, pushRights, retarget, setDescription } from './gitlab'
 import { moveTickets, ticketTitle } from './jira'
 import type { Mr } from './mrs'
+import { isSha, targetsOf } from './mrs'
 import type { Run, Step, StepId, StepState } from './steps'
 import { isRun, nextStep, setStep, storeKey } from './steps'
 import { checkTag } from './version'
@@ -167,31 +169,48 @@ async function resume($: EngineInterface, ctx: Ctx, step: Step): Promise<Ended> 
 // What follows a step's merge: push, then label (preprod) or branch deletion (prod).
 async function afterMerge($: EngineInterface, ctx: Ctx, id: StepId, wt: string): Promise<Ended> {
   const { run, config } = ctx
-  if (id === 'merge-main') return withHead($, wt, await pushHead($, wt, config.mainBranch))
+  if (id === 'merge-main') return mainPushed($, wt, `origin/${run.branch}`, await pushHead($, wt, config.mainBranch))
   if (id === 'merge-develop') return ended(await pushHead($, wt, config.developBranch))
   const project = await projectId($, ctx.root)
   if (project === null) return failed(NO_PROJECT)
   const mr = mrOf(run, id)
-  const tidy = run.kind === 'preprod'
-    ? [() => addLabel($, ctx.root, project, mr.iid, run.preprod?.label ?? '')]
-    : [() => waitMerged($, ctx.root, project, mr), () => deleteBranch($, ctx.root, project, mr.sourceBranch)]
-  const done = await chain([() => pushHead($, wt, run.branch), ...tidy])
-  return run.kind === 'preprod' ? withHead($, wt, done) : ended(done)
+  if (run.kind === 'preprod') {
+    return withHead($, wt, await chain([() => pushHead($, wt, run.branch), () => addLabel($, ctx.root, project, mr.iid, run.preprod?.label ?? '')]))
+  }
+  const pushed = await pushHead($, wt, run.branch)
+  if (!pushed.ok) return ended(pushed)
+  return (await waitMerged($, ctx, project, mr)) ?? ended(await deleteBranch($, ctx.root, project, mr.sourceBranch))
 }
 
-// A push to the branch the tag goes on: the commit pushed kept, the tag put on it and on nothing a third party pushed since.
+// A push to the preprod branch: the commit pushed kept, the tag put on it and on nothing a third party pushed since.
 async function withHead($: EngineInterface, wt: string, done: Done): Promise<Ended> {
   return done.ok ? { ...DONE, patch: { tagAt: await head($, wt) } } : ended(done)
 }
 
+// The push to main: the tag goes on the merge that brought the run's branch in, not on HEAD (a third party's commit
+// when the merge had nothing to do, the branch merged in GitLab already).
+async function mainPushed($: EngineInterface, wt: string, from: string, done: Done): Promise<Ended> {
+  if (!done.ok) return ended(done)
+  return { ...DONE, patch: { tagAt: (await mergedAt($, wt, from)) || (await head($, wt)) } }
+}
+
 // GitLab marks a moved MR merged a moment after the push: its branch is deleted only then, or kept.
-async function waitMerged($: EngineInterface, root: string, project: number, mr: Run['mrs'][number]): Promise<Done> {
-  for (let pause = 0; pause < MERGED_PAUSES; pause += 1) {
-    if ((await readMr($, root, project, mr.iid)).state === 'merged') return { ok: true }
-    await $.clock.sleep(MERGED_PAUSE_MS)
+// Null once merged; a new head on the MR stops the wait, GitLab will not mark it merged.
+async function waitMerged($: EngineInterface, ctx: Ctx, project: number, mr: Mr): Promise<Ended | null> {
+  for (let pause = 0; pause <= MERGED_PAUSES; pause += 1) {
+    if (pause > 0) await $.clock.sleep(MERGED_PAUSE_MS)
+    const live = await readMr($, ctx.root, project, mr.iid)
+    if (live.state === 'merged') return null
+    if (mr.sha !== undefined && isSha(live.sha) && live.sha !== mr.sha) return changedMr(ctx.run, mr, live.sha)
   }
-  if ((await readMr($, root, project, mr.iid)).state === 'merged') return { ok: true }
-  return { ok: false, error: `GitLab ne marque pas encore !${mr.iid} mergée : ${mr.sourceBranch} est gardée, reprenez plus tard` }
+  return failed(`GitLab ne marque pas encore !${mr.iid} mergée : ${mr.sourceBranch} est gardée, reprenez plus tard`)
+}
+
+const changedText = (mr: Mr): string => `!${mr.iid} a changé depuis le lancement : vérifiez-la puis relancez l'étape`
+
+// The MR's new head kept: the next press merges it.
+function changedMr(run: Run, mr: Mr, sha: string): Ended {
+  return { ...failed(changedText(mr)), patch: { mrs: withSha(run.mrs, mr.iid, sha) } }
 }
 
 async function readMr($: EngineInterface, root: string, project: number, iid: number): Promise<Record<string, unknown>> {
@@ -313,14 +332,23 @@ async function liveMr($: EngineInterface, ctx: Ctx, mr: Mr): Promise<{ isMerged:
   if (!read.ok) return { end: failed(`GitLab : ${errorLine(read.err) || 'échec'}`) }
   const live = jsonObject(read.out)
   if (live.state === 'merged' && live.target_branch === ctx.run.branch) return { isMerged: true }
+  const misplaced = wrongTarget(ctx, mr, live.target_branch)
+  if (misplaced !== null) return { end: failed(misplaced) }
+  const sha = isSha(live.sha) ? live.sha : ''
+  if (mr.sha !== undefined && sha === '') return { end: failed(`GitLab : commit de tête de !${mr.iid} illisible`) }
   const approved = await isApproved($, ctx, base, live.target_branch)
   if (typeof approved === 'string') return { end: failed(approved) }
-  const sha = typeof live.sha === 'string' ? live.sha : ''
   const isSame = mr.sha === undefined || sha === mr.sha
   const isDraft = live.draft === true || live.work_in_progress === true
   if (live.state === 'opened' && !isDraft && approved && isSame) return { isMerged: false }
-  const end = failed(`!${mr.iid} a changé depuis le lancement : vérifiez-la puis relancez l'étape`)
-  return { end: isSame || sha === '' ? end : { ...end, patch: { mrs: withSha(ctx.run.mrs, mr.iid, sha) } } }
+  return { end: isSame ? failed(changedText(mr)) : changedMr(ctx.run, mr, sha) }
+}
+
+// Not yet moved onto the run's branch, the MR must still aim at one of the path's targets.
+function wrongTarget(ctx: Ctx, mr: Mr, target: unknown): string | null {
+  const targets = targetsOf(ctx.run.kind, ctx.config)
+  if (target === ctx.run.branch || targets.includes(String(target))) return null
+  return `!${mr.iid} vise ${String(target)} au lieu de ${targets.join(' ou ')} : rétablissez sa cible puis relancez l'étape`
 }
 
 // Approval checked before the MR is moved onto the run's branch only: GitLab may judge it again by the new target's rules.
@@ -396,7 +424,7 @@ async function putTag($: EngineInterface, ctx: Ctx): Promise<Ended> {
   const fetched = await fetchBranches($, ctx.root, [on])
   if (!fetched.ok) return ended(fetched)
   const at = run.tagAt
-  if (at !== undefined && !(await isIn($, ctx.root, at, on))) return failed(`${at.slice(0, 9)} introuvable dans origin/${on}`)
+  if (at !== undefined && !(await isIn($, ctx.root, at, on))) return failed(notIn(at, on))
   const wt = await worktreeOf($, ctx)
   const detach = () => (at === undefined ? detachAt($, wt, on) : detachOn($, wt, at))
   const done = await chain([detach, () => tagOnHead($, wt, run.tag), () => pushTag($, wt, run.tag)])
@@ -404,6 +432,10 @@ async function putTag($: EngineInterface, ctx: Ctx): Promise<Ended> {
   if (!done.ok || !isLast) return withWorktree(ended(done), wt)
   await removeWorktree($, ctx.root, wt)
   return { ...DONE, patch: { worktree: null } }
+}
+
+function notIn(commit: string, branch: string): string {
+  return `${commit.slice(0, 9)} introuvable dans origin/${branch} : branche réécrite, posez le tag à la main ou abandonnez`
 }
 
 // A tag left by an earlier try on HEAD is kept (only pushed); one on another commit stops the step.
@@ -438,15 +470,37 @@ async function moveRunTickets($: EngineInterface, ctx: Ctx): Promise<Ended> {
   return { ...(errors.length === 0 ? DONE : failed(errors.join(' ; '))), patch }
 }
 
-// What an abandoned prod run leaves for the user to tidy: its branch on origin, the MRs moved onto it; null if nothing.
+// What an abandoned prod run leaves for the user to tidy: its branch on origin, the MRs moved onto it or merged in it;
+// null if nothing.
 export async function leftovers($: EngineInterface, root: string, run: Run): Promise<string | null> {
   if (run.kind === 'preprod') return null
-  const isMoved = (mr: Mr) => run.steps.some(one => one.id === `mr:${mr.iid}` && one.state !== 'todo')
-  const moved = run.mrs.filter(isMoved).map(mr => `!${mr.iid}`)
+  const { redirected, merged } = await movedMrs($, root, run)
   const parts = (await remoteHas($, root, run.branch)) ? [`branche ${run.branch} sur origin`] : []
-  const redirected = moved.length > 1 ? 'redirigées' : 'redirigée'
-  if (moved.length > 0) parts.push(`MR ${redirected} vers ${run.branch} : ${moved.join(', ')}`)
+  if (redirected.length > 0) parts.push(`MR ${agreed('redirigée', redirected)} vers ${run.branch} : ${redirected.join(', ')}`)
+  if (merged.length > 0) parts.push(`MR ${agreed('mergée', merged)} dans ${run.branch} : ${merged.join(', ')}`)
   return parts.length === 0 ? null : `À nettoyer : ${parts.join(' ; ')}`
+}
+
+function agreed(word: string, list: string[]): string {
+  return list.length > 1 ? `${word}s` : word
+}
+
+// The run's MRs whose step started, as GitLab has them now: open on the run's branch, or merged in it.
+async function movedMrs($: EngineInterface, root: string, run: Run): Promise<{ redirected: string[]; merged: string[] }> {
+  const found = { redirected: [] as string[], merged: [] as string[] }
+  const started = run.mrs.filter(mr => run.steps.some(one => one.id === `mr:${mr.iid}` && one.state !== 'todo'))
+  const project = started.length === 0 ? null : await projectId($, root)
+  if (project === null) return found
+  for (const mr of started) {
+    const live = await readMr($, root, project, mr.iid)
+    if (live.target_branch === run.branch) bucketOf(found, live.state)?.push(`!${mr.iid}`)
+  }
+  return found
+}
+
+function bucketOf(found: { redirected: string[]; merged: string[] }, state: unknown): string[] | null {
+  if (state === 'merged') return found.merged
+  return state === 'opened' ? found.redirected : null
 }
 
 async function git($: EngineInterface, cwd: string, args: string[]): Promise<string | null> {

@@ -71,6 +71,11 @@ function world(conflictOn: string[] = []) {
     fetchError: null as string | null,
     // Commits merge-base finds outside origin's branch.
     outside: new Set<string>(),
+    // Refs left by an earlier fetch for branches origin no longer has; the merge path rev-list walks.
+    local: new Set<string>(),
+    path: [] as string[],
+    // MRs as GitLab gives them once a branch is pushed.
+    onPush: {} as Record<string, unknown>,
     approved: {} as Record<string, boolean>,
     store: new Map<string, unknown>(),
     prompts: [] as string[],
@@ -80,12 +85,14 @@ function world(conflictOn: string[] = []) {
   const git = (args: string[]): ProcessRunResult => {
     const line = args.join(' ')
     if (line === 'rev-parse --git-common-dir') return ran('.git\n')
-    if (line.startsWith('rev-parse --verify --quiet refs/remotes/origin/')) return ran('', s.remote.has(line.slice(47)) ? 0 : 1)
+    if (line.startsWith('rev-parse --verify --quiet refs/remotes/origin/')) return ran('', s.remote.has(line.slice(47)) || s.local.has(line.slice(47)) ? 0 : 1)
+    if (line.startsWith('ls-remote --heads origin ')) return s.fetchError !== null ? { ...ran('', 128), stderr: s.fetchError } : ran(heads(args.slice(3)))
+    if (line.startsWith('rev-list --ancestry-path ')) return ran(s.path.join('\n'))
     if (line === 'rev-parse --verify --quiet MERGE_HEAD') return ran('', s.mergeHead ? 0 : 1)
     if (line === 'rev-parse --abbrev-ref HEAD') return ran(`${s.head}\n`)
     if (line === 'rev-parse HEAD') return ran('abc123\n')
     if (line.startsWith('rev-parse --verify --quiet refs/tags/')) return localTag(line.slice(37, -'^{commit}'.length))
-    if (line.startsWith('rev-parse --verify --quiet ') && line.endsWith('^{commit}')) return commit(line.slice(27, -9))
+    if (line.startsWith('rev-parse --verify --quiet ') && line.endsWith('^{commit}')) return commit(line.slice(27, -9).replace(/^--end-of-options /, ''))
     if (line === 'diff --name-only --diff-filter=U') return ran(s.unmerged.join('\n'))
     if (line.startsWith('for-each-ref')) return ran(s.tags.join('\n'))
     if (line === 'worktree list --porcelain') return ran(listed())
@@ -100,9 +107,13 @@ function world(conflictOn: string[] = []) {
     return ran('')
   }
   const listed = () => [...s.worktrees].map(([path, isGone]) => `worktree ${path}\nHEAD abc123\ndetached${isGone ? '\nprunable gitdir file points to non-existent location' : ''}\n`).join('\n')
+  const heads = (refs: string[]) => refs.filter(ref => s.remote.has(ref.slice('refs/heads/'.length))).map(ref => `abc123\t${ref}`).join('\n')
   const fetched = (refspecs: string[]): ProcessRunResult => {
     if (s.fetchError !== null) return { ...ran('', 128), stderr: s.fetchError }
-    for (const branch of refspecs.map(one => one.slice('+refs/heads/'.length, one.indexOf(':')))) {
+    const branches = refspecs.map(one => one.slice('+refs/heads/'.length, one.indexOf(':')))
+    const missing = branches.find(branch => !s.remote.has(branch))
+    if (missing !== undefined) return { ...ran('', 128), stderr: `fatal: couldn't find remote ref refs/heads/${missing}` }
+    for (const branch of branches) {
       s.stale.delete(branch)
       if ((s.races[branch] ?? 0) > 0) (s.races[branch] = (s.races[branch] ?? 0) - 1), s.stale.add(branch)
     }
@@ -113,6 +124,7 @@ function world(conflictOn: string[] = []) {
   const pushed = (branch: string) => {
     s.remote.add(branch)
     Object.entries(s.targets).filter(([, target]) => target === branch).forEach(([iid]) => (s.read[iid] = { state: 'merged', target_branch: branch }))
+    Object.assign(s.read, s.onPush)
   }
   const commit = (ref: string): ProcessRunResult => {
     const sha = ref === 'MERGE_HEAD' && !s.mergeHead ? undefined : s.commits[ref]
@@ -428,6 +440,7 @@ test('readTemplate picks Default.md, else the option, else nothing', async () =>
 
 test('a tag already put on HEAD is only pushed', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.localTags['3.12.1'] = 'abc123'
   const run = await runStep(engine, ROOT, doneUntil(hotfix(), 'tag'), cfg)
   expect(run.steps.find(step => step.id === 'tag')?.state).toBe('done')
@@ -437,6 +450,7 @@ test('a tag already put on HEAD is only pushed', async () => {
 
 test('a tag already put on another commit stops the step', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.localTags['3.12.1'] = 'def456'
   const run = await runStep(engine, ROOT, doneUntil(hotfix(), 'tag'), cfg)
   expect(nextStep(run)).toMatchObject({ id: 'tag', state: 'failed', detail: 'Le tag 3.12.1 existe déjà sur def456, HEAD est sur abc123' })
@@ -445,9 +459,14 @@ test('a tag already put on another commit stops the step', async () => {
 
 test('an MR step run again after its push does not move the merged MR', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.read['12'] = { state: 'merged', target_branch: 'hotfix/3.12.1' }
+  // GitLab deleted the source on merge: fetching it would fail, so it is left out.
+  s.remote.delete('feature/PROJ-12-login')
+  s.local.add('feature/PROJ-12-login')
   const run = await runStep(engine, ROOT, setStep(doneUntil(hotfix(), 'mr:12'), 'mr:12', 'failed', 'x'), cfg)
   expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
+  expect(s.lines.filter(line => line.startsWith('git fetch'))).toEqual(['git fetch --no-tags origin +refs/heads/hotfix/3.12.1:refs/remotes/origin/hotfix/3.12.1'])
   expect(s.stdins.some(one => 'target_branch' in (one.body as object))).toBe(false)
 })
 
@@ -467,6 +486,7 @@ const COMMITTED = { 'HEAD^1': 't1', 'origin/hotfix/3.12.1': 't1', 'HEAD^2': 's1'
 
 test('a merge step left running with its merge under way is resumed, not redone', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.commits = UNDER_WAY
   s.mergeHead = true
   s.unmerged = ['a.php']
@@ -477,6 +497,7 @@ test('a merge step left running with its merge under way is resumed, not redone'
 
 test('a merge step left running with its merge done but not pushed goes on with the push', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.commits = COMMITTED
   s.targets['12'] = 'hotfix/3.12.1'
   const run = await runStep(engine, ROOT, setStep(doneUntil(hotfix(), 'mr:12'), 'mr:12', 'running'), cfg)
@@ -499,6 +520,7 @@ test('merge-develop left running on the head merge-main pushed is redone, its he
 
 test('an MR GitLab does not mark merged keeps its branch, the step failed', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.read['12'] = { state: 'opened', target_branch: 'hotfix/3.12.1' }
   const run = await runStep(engine, ROOT, doneUntil(hotfix(), 'mr:12'), cfg)
   expect(nextStep(run)).toMatchObject({
@@ -513,6 +535,7 @@ test('an MR GitLab does not mark merged keeps its branch, the step failed', asyn
 
 test('an MR step without a worktree saves the one it prepares, so Claude can be asked about its conflict', async () => {
   const { engine, s } = world(['origin/feature/PROJ-12-login'])
+  s.remote.add('hotfix/3.12.1')
   const run = await runStep(engine, ROOT, { ...doneUntil(hotfix(), 'mr:12'), worktree: null }, cfg)
   expect(nextStep(run)?.state).toBe('conflict')
   expect(run.worktree).toBe(WT)
@@ -558,6 +581,7 @@ test('a preprod Jira step run again without a worktree adds none', async () => {
 
 test('a delete-branch step run again without a worktree adds none', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   const run = await runStep(engine, ROOT, { ...doneUntil(hotfix(), 'delete-branch'), worktree: null }, cfg)
   expect(run.steps.find(step => step.id === 'delete-branch')?.state).toBe('done')
   expect(s.lines).toContain('glab api -X DELETE projects/7/repository/branches/hotfix%2F3.12.1')
@@ -571,7 +595,7 @@ test('a push refused because origin moved after the fetch succeeds on Reprendre,
   s.races.main = 1
   s.remote.add('hotfix/3.12.1')
   let run = await runStep(engine, ROOT, doneUntil(hotfix(), 'merge-main'), cfg)
-  expect(nextStep(run)).toMatchObject({ id: 'merge-main', state: 'failed', detail: '! [rejected]        HEAD -> main (non-fast-forward)' })
+  expect(nextStep(run)).toMatchObject({ id: 'merge-main', state: 'failed', detail: '! [rejected]        HEAD -> main (non-fast-forward) — origin a avancé : Reprendre relira la branche' })
   run = await runStep(engine, ROOT, run, cfg)
   expect(run.steps.find(step => step.id === 'merge-main')?.state).toBe('done')
   expect(s.lines.filter(line => line === MAIN_FETCH)).toHaveLength(2)
@@ -580,6 +604,7 @@ test('a push refused because origin moved after the fetch succeeds on Reprendre,
 
 test('an MR step and the tag step fetch their branches first', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.races['hotfix/3.12.1'] = 1
   let run = await runStep(engine, ROOT, doneUntil(hotfix(), 'mr:12'), cfg)
   expect(nextStep(run)?.state).toBe('failed')
@@ -605,6 +630,7 @@ const withSeen = () => doneUntil(planRun('hotfix', '3.12.1', [SEEN], cfg, null, 
 
 test('an MR unchanged since the form has the head seen there merged', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.read['12'] = { state: 'opened', target_branch: 'main', sha: 'a1b2c3d' }
   s.commits['a1b2c3d'] = 'a1b2c3d'
   const run = await runStep(engine, ROOT, withSeen(), cfg)
@@ -614,6 +640,7 @@ test('an MR unchanged since the form has the head seen there merged', async () =
 
 test('an MR pushed to since the form stops its step, its new head merged on the next press', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.read['12'] = { state: 'opened', target_branch: 'main', sha: 'f00d000' }
   s.commits['f00d000'] = 'f00d000'
   let run = await runStep(engine, ROOT, withSeen(), cfg)
@@ -630,6 +657,7 @@ test('an MR closed, back to draft or no longer approved stops its step', async (
   const changed = [{ state: 'closed' }, { state: 'opened', draft: true }, { state: 'opened', approved: false }]
   for (const { approved, ...read } of changed) {
     const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
     s.read['12'] = { target_branch: 'main', sha: 'a1b2c3d', ...read }
     if (approved === false) s.approved['12'] = false
     const run = await runStep(engine, ROOT, withSeen(), cfg)
@@ -641,6 +669,7 @@ test('an MR closed, back to draft or no longer approved stops its step', async (
 
 test('a worktree whose folder is gone is made again, the step done', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.worktrees.set(WT, true)
   const run = await runStep(engine, ROOT, doneUntil(hotfix(), 'mr:12'), cfg)
   expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
@@ -673,14 +702,16 @@ test('a third party pushing to main between its merge and the tag: the tag goes 
 
 test('our merge no longer in origin/main stops the tag step, nothing tagged', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.outside.add('abc123')
   const run = await runStep(engine, ROOT, { ...doneUntil(hotfix(), 'tag'), tagAt: 'abc123' }, cfg)
-  expect(nextStep(run)).toMatchObject({ id: 'tag', state: 'failed', detail: 'abc123 introuvable dans origin/main' })
+  expect(nextStep(run)).toMatchObject({ id: 'tag', state: 'failed', detail: 'abc123 introuvable dans origin/main : branche réécrite, posez le tag à la main ou abandonnez' })
   expect(s.lines.some(line => line.startsWith('git tag') || line.startsWith('git checkout'))).toBe(false)
 })
 
 test('approval is checked before the MR is moved onto the run branch only', async () => {
   const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
   s.approved['12'] = false
   s.read['12'] = { state: 'opened', target_branch: 'hotfix/3.12.1', sha: 'a1b2c3d' }
   s.commits['a1b2c3d'] = 'a1b2c3d'
@@ -688,4 +719,62 @@ test('approval is checked before the MR is moved onto the run branch only', asyn
   const run = await runStep(engine, ROOT, withSeen(), cfg)
   expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
   expect(s.lines.some(line => line.endsWith('/approvals'))).toBe(false)
+})
+
+test('the run branch deleted from origin (its MR merged in GitLab) keeps its last ref, merge-main done', async () => {
+  const { engine, s } = world()
+  s.local.add('hotfix/3.12.1')
+  const run = await runStep(engine, ROOT, doneUntil(hotfix(), 'merge-main'), cfg)
+  expect(run.steps.find(step => step.id === 'merge-main')?.state).toBe('done')
+  expect(s.lines).toContain('git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main')
+})
+
+test('the run branch deleted from origin and never fetched stops the step, saying what to do', async () => {
+  const { engine, s } = world()
+  const run = await runStep(engine, ROOT, doneUntil(hotfix(), 'merge-develop'), cfg)
+  expect(nextStep(run)).toMatchObject({ state: 'failed', detail: "hotfix/3.12.1 supprimée d'origin : recréez-la ou abandonnez le parcours" })
+  expect(changes(s)).toEqual([])
+})
+
+test('merge-main with nothing to merge tags the merge that brought the branch in, not a third party head', async () => {
+  const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
+  s.path = ['m1', 'x2']
+  const run = await runStep(engine, ROOT, doneUntil(hotfix(), 'merge-main'), cfg)
+  expect(run.tagAt).toBe('m1')
+  expect(s.lines).toContain('git rev-list --ancestry-path --topo-order --reverse --end-of-options origin/hotfix/3.12.1..HEAD')
+})
+
+test('an MR whose head GitLab does not give stops its step, nothing kept', async () => {
+  for (const sha of [undefined, '', '--upload-pack=x']) {
+    const { engine, s } = world()
+    s.remote.add('hotfix/3.12.1')
+    s.read['12'] = { state: 'opened', target_branch: 'main', sha }
+    const run = await runStep(engine, ROOT, withSeen(), cfg)
+    expect(nextStep(run)).toMatchObject({ state: 'failed', detail: 'GitLab : commit de tête de !12 illisible' })
+    expect(run.mrs[0]?.sha).toBe('a1b2c3d')
+    expect(changes(s)).toEqual([])
+  }
+})
+
+test('an MR pushed to while GitLab marks it merged stops the wait, its new head kept, its branch kept', async () => {
+  const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
+  s.read['12'] = { state: 'opened', target_branch: 'main', sha: 'a1b2c3d' }
+  s.commits['a1b2c3d'] = 'a1b2c3d'
+  s.onPush = { 12: { state: 'opened', target_branch: 'hotfix/3.12.1', sha: 'f00d000' } }
+  const run = await runStep(engine, ROOT, withSeen(), cfg)
+  expect(nextStep(run)).toMatchObject({ id: 'mr:12', state: 'failed', detail: "!12 a changé depuis le lancement : vérifiez-la puis relancez l'étape" })
+  expect(run.mrs[0]?.sha).toBe('f00d000')
+  expect(s.sleeps).toEqual([])
+  expect(s.lines.some(line => line.includes(' DELETE '))).toBe(false)
+})
+
+test('an MR not yet moved that aims at another branch than the path targets stops its step', async () => {
+  const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
+  s.read['12'] = { state: 'opened', target_branch: 'develop', sha: 'a1b2c3d' }
+  const run = await runStep(engine, ROOT, withSeen(), cfg)
+  expect(nextStep(run)).toMatchObject({ state: 'failed', detail: "!12 vise develop au lieu de main : rétablissez sa cible puis relancez l'étape" })
+  expect(s.lines.some(line => line.includes('-X PUT'))).toBe(false)
 })

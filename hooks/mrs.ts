@@ -31,6 +31,10 @@ type RawMr = {
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
 const SHA = /^[0-9a-f]{7,64}$/
 
+export function isSha(value: unknown): value is string {
+  return typeof value === 'string' && SHA.test(value)
+}
+
 // An MR of the GitLab API, null when its number, title or branches are missing.
 export function toMr(raw: unknown): Mr | null {
   if (raw === null || typeof raw !== 'object') return null
@@ -46,8 +50,7 @@ export function toMr(raw: unknown): Mr | null {
     webUrl: text(data.web_url),
     author: text(data.author?.username),
   }
-  const sha = text(data.sha)
-  return SHA.test(sha) ? { ...mr, ticket: ticketOf(mr), sha } : { ...mr, ticket: ticketOf(mr) }
+  return isSha(data.sha) ? { ...mr, ticket: ticketOf(mr), sha: data.sha } : { ...mr, ticket: ticketOf(mr) }
 }
 
 // The branch, then the title, then a changelog [#KEY] of the description, then its first key.

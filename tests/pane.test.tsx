@@ -420,15 +420,24 @@ test('the check refuses a run branch already on origin, left by a run abandoned 
   await ui.unmount()
 })
 
-test('Abandonner confirmed lists in a toast the run branch on origin and the MRs moved onto it', async ($, on) => {
-  const moved = setStep(doneUntil(planned, 'mr:12'), 'mr:12', 'failed', 'push refusé')
-  const w = world(on, { [storeKey(ROOT)]: moved }, { onOrigin: ['hotfix/3.12.1'] })
+test('Abandonner confirmed lists in a toast the run branch on origin, the MRs moved onto it and those merged in it', async ($, on) => {
+  const two = planRun('hotfix', '3.12.1', [MR12, { ...MR12, iid: 13 }, { ...MR12, iid: 14 }], cfg, null, 1)
+  const moved = setStep(setStep(doneUntil(two, 'mr:13'), 'mr:13', 'failed', 'push refusé'), 'mr:14', 'todo')
+  const gitlab = {
+    ...GITLAB,
+    'api projects/42/merge_requests/12': { state: 'merged', target_branch: 'hotfix/3.12.1' },
+    'api projects/42/merge_requests/13': { state: 'opened', target_branch: 'hotfix/3.12.1' },
+  }
+  const w = world(on, { [storeKey(ROOT)]: moved }, { onOrigin: ['hotfix/3.12.1'], gitlab })
   const ui = await open($)
   await ui.press({ key: 'abandon' })
   expect(w.toasts).toEqual([])
   await ui.press({ key: 'abandon' })
   expect(w.store.get(storeKey(ROOT))).toBeUndefined()
-  expect(w.toasts).toEqual(['À nettoyer : branche hotfix/3.12.1 sur origin ; MR redirigée vers hotfix/3.12.1 : !12'])
+  expect(w.toasts).toEqual([
+    'À nettoyer : branche hotfix/3.12.1 sur origin ; MR redirigée vers hotfix/3.12.1 : !13 ; MR mergée dans hotfix/3.12.1 : !12',
+  ])
+  expect(w.lines).not.toContain('glab api projects/42/merge_requests/14')
   await ui.unmount()
 })
 

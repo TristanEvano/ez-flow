@@ -59,9 +59,35 @@ export async function fetchAll($: EngineInterface, root: string): Promise<Done> 
 }
 
 // The branches fetched again into refs/remotes/origin/ by explicit refspecs, just before a step merges or tags.
+// Only those origin still has: one deleted there (an MR merged in GitLab with its branch) keeps its last fetched ref.
 export async function fetchBranches($: EngineInterface, root: string, branches: string[]): Promise<Done> {
-  const refspecs = [...new Set(branches)].map(branch => `+refs/heads/${branch}:refs/remotes/origin/${branch}`)
+  const wanted = [...new Set(branches)]
+  const listed = await git($, root, ['ls-remote', '--heads', 'origin', ...wanted.map(branch => `refs/heads/${branch}`)], LONG)
+  if (listed.exitCode !== 0) return done(listed)
+  const names = lines(listed.stdout).map(line => line.split('\t')[1] ?? '')
+  const present = wanted.filter(branch => names.includes(`refs/heads/${branch}`))
+  const gone = await goneOf($, root, wanted.filter(branch => !present.includes(branch)))
+  if (gone !== null) return { ok: false, error: `${gone} supprimée d'origin : recréez-la ou abandonnez le parcours` }
+  if (present.length === 0) return { ok: true }
+  const refspecs = present.map(branch => `+refs/heads/${branch}:refs/remotes/origin/${branch}`)
   return done(await git($, root, ['fetch', '--no-tags', 'origin', ...refspecs], LONG))
+}
+
+// The first branch absent from origin with no ref left from an earlier fetch; null if none.
+async function goneOf($: EngineInterface, root: string, absent: string[]): Promise<string | null> {
+  for (const branch of absent) {
+    if (!(await isUpToDate($, root, branch))) return branch
+  }
+  return null
+}
+
+// The commit that brought `from` into HEAD: the oldest on the path between them (the merge, its parents HEAD's base and
+// `from`), else `from` itself (already in HEAD by a fast-forward); empty if unknown.
+export async function mergedAt($: EngineInterface, wt: string, from: string): Promise<string> {
+  const path = await git($, wt, ['rev-list', '--ancestry-path', '--topo-order', '--reverse', '--end-of-options', `${from}..HEAD`])
+  const first = lines(path.stdout)[0]
+  if (path.exitCode === 0 && first !== undefined) return first
+  return (await git($, wt, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${from}^{commit}`])).stdout.trim()
 }
 
 // The branch exists on origin, asked to origin; its last fetched ref when origin does not answer.
@@ -151,7 +177,7 @@ export async function cleanWorktree($: EngineInterface, wt: string): Promise<Don
 export async function mergeInto($: EngineInterface, wt: string, source: string, target: string, commit?: string): Promise<Done> {
   const from = commit ?? `origin/${source}`
   const ref = commit === undefined ? `refs/remotes/origin/${source}` : `${commit}^{commit}`
-  const remote = await git($, wt, ['rev-parse', '--verify', '--quiet', ref])
+  const remote = await git($, wt, ['rev-parse', '--verify', '--quiet', '--end-of-options', ref])
   if (remote.exitCode !== 0) return { ok: false, error: `${from} introuvable` }
   const message = `Merge branch '${source}' into '${target}'`
   const merged = await git($, wt, ['merge', '--no-ff', '-m', message, '--end-of-options', from], LONG)
@@ -169,9 +195,12 @@ export async function isMergeResolved($: EngineInterface, wt: string): Promise<b
   return mergeHead.exitCode !== 0 && (await unmerged($, wt)).length === 0
 }
 
-// HEAD pushed onto origin/<branch> by an explicit refspec.
+// HEAD pushed onto origin/<branch> by an explicit refspec; refused as origin moved on, Reprendre fetches it again.
 export async function pushHead($: EngineInterface, wt: string, branch: string): Promise<Done> {
-  return done(await git($, wt, ['push', 'origin', `HEAD:refs/heads/${branch}`], LONG))
+  const pushed = await git($, wt, ['push', 'origin', `HEAD:refs/heads/${branch}`], LONG)
+  const result = done(pushed)
+  if (result.ok || !/non-fast-forward|fetch first/.test(pushed.stderr)) return result
+  return { ok: false, error: `${'error' in result ? result.error : ''} — origin a avancé : Reprendre relira la branche` }
 }
 
 export async function pushTag($: EngineInterface, wt: string, tag: string): Promise<Done> {

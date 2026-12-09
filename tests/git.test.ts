@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
 
-import { cleanWorktree, detachAt, dropWorktree, errorLine, fetchAll, fetchBranches, isMergeResolved, mergeInto, prepareWorktree, pushHead, pushTag, remoteHas, tagHead, tags } from '../hooks/git'
+import { cleanWorktree, detachAt, dropWorktree, errorLine, fetchAll, fetchBranches, isMergeResolved, mergedAt, mergeInto, prepareWorktree, pushHead, pushTag, remoteHas, tagHead, tags } from '../hooks/git'
 
 const ROOT = '/work/app'
 const WT = `${ROOT}/.git/ez-flow/3.12.1`
@@ -87,24 +87,54 @@ test('mergeInto reports the conflicting files', async () => {
 })
 
 test('mergeInto refuses a source missing on origin, never a local branch', async () => {
-  const { engine, calls } = world([['git rev-parse --verify --quiet refs/remotes/origin/hotfix/3.12.1', ran('', 1)]])
+  const { engine, calls } = world([['git rev-parse --verify --quiet --end-of-options refs/remotes/origin/hotfix/3.12.1', ran('', 1)]])
   expect(await mergeInto(engine, WT, 'hotfix/3.12.1', 'main')).toEqual({ ok: false, error: 'origin/hotfix/3.12.1 introuvable' })
   expect(calls.some(call => call.line.startsWith('git merge'))).toBe(false)
 })
 
 test('mergeInto merges the commit given, missing locally refused', async () => {
-  const { engine, calls } = world([['git rev-parse --verify --quiet dead000^{commit}', ran('', 1)]])
+  const { engine, calls } = world([['git rev-parse --verify --quiet --end-of-options dead000^{commit}', ran('', 1)]])
   expect(await mergeInto(engine, WT, 'feature/x', 'hotfix/3.12.1', 'a1b2c3d')).toEqual({ ok: true })
   expect(calls.at(-1)?.line).toBe("git merge --no-ff -m Merge branch 'feature/x' into 'hotfix/3.12.1' --end-of-options a1b2c3d")
   expect(await mergeInto(engine, WT, 'feature/x', 'hotfix/3.12.1', 'dead000')).toEqual({ ok: false, error: 'dead000 introuvable' })
 })
 
-test('fetchBranches fetches each branch once into refs/remotes/origin, without tags', async () => {
-  const { engine, calls } = world([])
+test('fetchBranches fetches each branch origin has once into refs/remotes/origin, without tags', async () => {
+  const both = ran('a\trefs/heads/main\nb\trefs/heads/hotfix/3.12.1\n')
+  const { engine, calls } = world([['git ls-remote', both]])
   expect(await fetchBranches(engine, ROOT, ['main', 'hotfix/3.12.1', 'main'])).toEqual({ ok: true })
   expect(calls.map(call => call.line)).toEqual([
+    'git ls-remote --heads origin refs/heads/main refs/heads/hotfix/3.12.1',
     'git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main +refs/heads/hotfix/3.12.1:refs/remotes/origin/hotfix/3.12.1',
   ])
+})
+
+test('fetchBranches keeps the last ref of a branch deleted from origin, names one never fetched', async () => {
+  const kept = world([['git ls-remote', ran('a\trefs/heads/main\n')]])
+  expect(await fetchBranches(kept.engine, ROOT, ['main', 'hotfix/3.12.1'])).toEqual({ ok: true })
+  expect(kept.calls.at(-1)?.line).toBe('git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main')
+  const gone = world([['git ls-remote', ran('a\trefs/heads/main\n')], ['git rev-parse --verify --quiet refs/remotes/origin/hotfix/3.12.1', ran('', 1)]])
+  expect(await fetchBranches(gone.engine, ROOT, ['main', 'hotfix/3.12.1'])).toEqual({
+    ok: false,
+    error: "hotfix/3.12.1 supprimée d'origin : recréez-la ou abandonnez le parcours",
+  })
+  expect(gone.calls.some(call => call.line.startsWith('git fetch'))).toBe(false)
+})
+
+test('mergedAt gives the oldest commit between what is merged and HEAD, else that commit', async () => {
+  const path = world([['git rev-list', ran('m1\nh2\n')]])
+  expect(await mergedAt(path.engine, WT, 'origin/hotfix/3.12.1')).toBe('m1')
+  expect(path.calls[0]?.line).toBe('git rev-list --ancestry-path --topo-order --reverse --end-of-options origin/hotfix/3.12.1..HEAD')
+  const forward = world([['git rev-parse', ran('h1\n')]])
+  expect(await mergedAt(forward.engine, WT, 'origin/hotfix/3.12.1')).toBe('h1')
+})
+
+test('a push refused as origin moved says Reprendre fetches again', async () => {
+  const { engine } = world([['git push', ran('', 1, ' ! [rejected]        HEAD -> main (fetch first)\n')]])
+  expect(await pushHead(engine, WT, 'main')).toEqual({
+    ok: false,
+    error: '! [rejected]        HEAD -> main (fetch first) — origin a avancé : Reprendre relira la branche',
+  })
 })
 
 test('remoteHas asks origin, its last fetched ref when origin does not answer', async () => {

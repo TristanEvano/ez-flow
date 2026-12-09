@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import type { Engine, Plugin } from 'claude-code/testing'
+import type { Engine, MockClock, Plugin } from 'claude-code/testing'
 import type { CommandRunInput, ModelCompleteResult, On, ProcessRunResult, ToolInfo } from 'claude-code'
 
 import { cleanReply } from '../hooks/changelog'
@@ -89,14 +89,19 @@ type World = {
   opened: string[]
   // While set, the branch fetch waits for it.
   gate: Promise<void> | null
+  // origin's tags: those on main, and all of them.
+  tags: { main: string; all: string }
+  // The app restores the ez-flow pane at start.
+  isRestored: boolean
+  clock: MockClock
 }
 
 function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
   if (args === 'rev-parse --show-toplevel') return ran(`${ROOT}\n`)
   if (args.startsWith('rev-parse --verify --quiet refs/tags/')) return ran('', 1)
   if (args === 'fetch --prune --no-tags origin') return w.fetchFails-- > 0 ? ran('', 128, FETCH_ERROR) : ran('')
-  if (args === 'for-each-ref --format=%(refname:strip=3) --merged origin/main refs/ez-flow/tags') return ran('3.12.0\n')
-  if (args === 'for-each-ref --format=%(refname:strip=3) refs/ez-flow/tags') return ran('3.12.0\n4.0.0-rc6\n4.0.10-rc6\n')
+  if (args === 'for-each-ref --format=%(refname:strip=3) --merged origin/main refs/ez-flow/tags') return ran(w.tags.main)
+  if (args === 'for-each-ref --format=%(refname:strip=3) refs/ez-flow/tags') return ran(w.tags.all)
   return ran('')
 }
 
@@ -118,9 +123,13 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     isModelDown: false,
     opened: [],
     gate: null,
+    tags: { main: '3.12.0\n', all: '3.12.0\n4.0.0-rc6\n4.0.10-rc6\n' },
+    isRestored: false,
+    clock: undefined as unknown as MockClock,
     ...w,
   }
-  mock.clock(on, { now: Date.parse('2026-12-09T10:00:00Z') })
+  if (state.isRestored) on('ui.panes', () => ({ value: [{ id: 'ez-flow', title: 'ez-flow', isShown: true, isFocused: false, isPlaced: true }] }))
+  state.clock = mock.clock(on, { now: Date.parse('2026-12-09T10:00:00Z') })
   on('store.get', (_, e) => ({ value: state.store.get(e.key) }))
   on('store.set', (_, e) => {
     state.store.set(e.key, e.value)
@@ -173,10 +182,21 @@ async function until(isMet: () => boolean): Promise<void> {
   for (let tries = 0; tries < 10_000 && !isMet(); tries++) await Promise.resolve()
 }
 
+function textOf(node: unknown): string {
+  if (typeof node === 'string') return node
+  const children = (node as { children?: unknown[] } | null)?.children ?? []
+  return children.map(textOf).join(' ')
+}
+
 type Mounted = Pick<Awaited<ReturnType<typeof open>>, 'find'>
 
 const tagOf = async (ui: Mounted) => (await ui.find({ type: 'Input', key: 'tag' }))?.props.value
 const isLaunchOff = async (ui: Mounted) => (await ui.find({ type: 'Button', key: 'launch' }))?.props.dimColor
+// A summary line: its texts joined.
+const infoOf = async (ui: Mounted, key: string) => {
+  const found = await ui.find({ key })
+  return found === undefined ? undefined : textOf(found).replace(/\s+/g, ' ').trim()
+}
 const labelOf = async (ui: Mounted, key: string) => (await ui.find({ type: 'Button', key }))?.props.label
 
 test('Hotfix → production proposes the next tag, an existing tag greys Lancer', async ($, on) => {
@@ -222,8 +242,8 @@ test('in preprod, a plain X.Y.Z becomes its next release candidate on Enter', { 
   await ui.input({ key: 'tag', text: '4.0.0', kind: 'change' })
   expect(await tagOf(ui)).toBe('4.0.0')
   expect(await ui.find({ type: 'Text', text: /Tag invalide/ })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /^Tag :/ }))?.text).toBe('Tag : 4.0.0-rc7')
-  expect((await ui.find({ type: 'Text', text: /^Label/ }))?.text).toBe('Label : In testing - Preprod 1')
+  expect(await infoOf(ui, 'sum-tag')).toBe('🏷️ Tag : 4.0.0-rc7')
+  expect(await infoOf(ui, 'sum-label')).toBe('🔖 Label : In testing - Preprod 1')
   await ui.input({ key: 'tag', text: '4.0.0' })
   expect(await tagOf(ui)).toBe('4.0.0-rc7')
   await ui.select({ key: 'preprod', value: 'feature/deploy-preprod' })
@@ -242,7 +262,7 @@ test('in preprod, the rc is added at Lancer, not at each keystroke', { options: 
   expect(await isLaunchOff(ui)).toBe(false)
   await ui.press({ key: 'launch' })
   expect((w.store.get(storeKey(ROOT)) as Run).tag).toBe('4.0.10-rc7')
-  expect((await ui.find({ type: 'Text', text: /^Release → preprod ·/ }))?.text).toBe('Release → preprod · 4.0.10-rc7 · 0 MR')
+  expect((await ui.find({ type: 'Text', text: /^👷 Release → preprod ·/ }))?.text).toBe('👷 Release → preprod · 4.0.10-rc7 · 0 MR')
   await ui.unmount()
 })
 
@@ -268,11 +288,14 @@ test('the MR list filters on a ticket, Lancer then the step button passes check 
   expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
   await ui.press({ key: 'mr-12' })
   expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
-  expect((await ui.find({ type: 'Text', text: /^Branche/ }))?.text).toBe('Branche : hotfix/3.12.1')
-  expect((await ui.find({ type: 'Text', text: /^MR :/ }))?.text).toBe('MR : !12 Connexion')
-  expect(await ui.find({ type: 'Text', text: /^Jira/ })).toBeUndefined()
+  expect(await infoOf(ui, 'sum-branch')).toBe('🌿 Branche : hotfix/3.12.1')
+  expect(await infoOf(ui, 'sum-mrs')).toBe('🔀 MR (1) : !12 Connexion')
+  expect(await infoOf(ui, 'sum-jira')).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^3\.12\.1$/ }))?.props).toMatchObject({ weight: 'bold', color: 'success' })
+  expect((await ui.find({ type: 'Text', text: /^!12$/ }))?.props.weight).toBe('bold')
+  expect((await ui.find({ type: 'Text', text: '· alice · PROJ-12' }))?.props.dimColor).toBe(true)
   await ui.press({ key: 'launch' })
-  expect((await ui.find({ type: 'Text', text: /^Hotfix → production ·/ }))?.text).toBe('Hotfix → production · 3.12.1 · 1 MR')
+  expect((await ui.find({ type: 'Text', text: /^🔥 Hotfix → production ·/ }))?.text).toBe('🔥 Hotfix → production · 3.12.1 · 1 MR')
   expect((await ui.find({ type: 'Text', text: /^Vérifier/ }))?.text).toBe('Vérifier main, develop, le tag et les droits · à faire')
   expect(await labelOf(ui, 'execute')).toBe('Vérifier')
   await ui.press({ key: 'execute' })
@@ -300,7 +323,8 @@ test('changing the path proposes its tag again and keeps the checked MRs still l
   expect(await tagOf(ui)).toBe('3.13.0')
   expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
   expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /^Branche/ }))?.text).toBe('Branche : release/3.13.0')
+  expect(await infoOf(ui, 'sum-branch')).toBe('🌿 Branche : release/3.13.0')
+  expect(await infoOf(ui, 'sum-mrs')).toBe('🔀 MR (1) : !12 Connexion')
   w.gitlab[DEVELOP_MRS] = GITLAB[DEVELOP_MRS]
   await ui.select({ key: 'path', value: 'hotfix' })
   expect(await tagOf(ui)).toBe('3.12.1')
@@ -345,6 +369,8 @@ test('a saved run reopens on its failed step with Reprendre', async ($, on) => {
   world(on, { [storeKey(ROOT)]: failed })
   const ui = await open($)
   expect((await ui.find({ type: 'Text', text: /^Créer hotfix/ }))?.text).toBe('Créer hotfix/3.12.1 depuis main · en échec')
+  expect((await ui.find({ type: 'Text', text: /^Créer hotfix/ }))?.props).toMatchObject({ color: 'error', weight: 'semibold' })
+  expect((await ui.find({ type: 'Text', text: /^Vérifier/ }))?.props.color).toBe('success')
   expect((await ui.find({ type: 'Text', text: 'push refusé' }))?.text).toBe('push refusé')
   expect((await ui.find({ type: 'Button', key: 'execute' }))?.props.label).toBe('Reprendre')
   await ui.unmount()
@@ -416,7 +442,7 @@ test('a failed MR list greys Lancer, Réessayer loads it again', async ($, on) =
   await ui.unmount()
 })
 
-test('while the opening fetch runs, Lancer is greyed and a tag typed is kept once it ends', async ($, on) => {
+test('while the opening fetch runs, no tag is proposed and Lancer is greyed', async ($, on) => {
   const { gate, release } = gated()
   const w = world(on, {}, { gate })
   await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
@@ -424,12 +450,88 @@ test('while the opening fetch runs, Lancer is greyed and a tag typed is kept onc
   await until(() => w.lines.includes(BRANCH_FETCH))
   expect(w.lines.filter(line => line === BRANCH_FETCH).length).toBeGreaterThan(0)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Input', key: 'tag' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: '…' }))?.text).toBe('…')
   expect(await isLaunchOff(ui)).toBe(true)
-  await ui.input({ key: 'tag', text: '3.12.7', kind: 'change' })
   release()
   await opening
-  expect(await tagOf(ui)).toBe('3.12.7')
+  expect(await tagOf(ui)).toBe('3.12.1')
   expect(await isLaunchOff(ui)).toBe(false)
+  await ui.unmount()
+})
+
+test('a tag typed while the form fetches again is kept once the fetch ends', async ($, on) => {
+  const { gate, release } = gated()
+  const w = world(on)
+  const ui = await open($)
+  await ui.press({ key: 'launch' })
+  w.gate = gate
+  await ui.press({ key: 'abandon' })
+  const abandoning = ui.press({ key: 'abandon' })
+  await until(() => w.lines.filter(line => line === BRANCH_FETCH).length === 2)
+  expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(2)
+  await ui.input({ key: 'tag', text: '3.12.7', kind: 'change' })
+  release()
+  await abandoning
+  expect(await tagOf(ui)).toBe('3.12.7')
+  await ui.unmount()
+})
+
+test('a pane the app restores at start is filled after the start, which does not wait for the fetch', async ($, on) => {
+  const { gate, release } = gated()
+  const w = world(on, {}, { isRestored: true, gate })
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  await w.clock.settle()
+  expect(w.lines).toContain(BRANCH_FETCH)
+  release()
+  await w.clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: '…' })).toBeUndefined()
+  expect(await tagOf(ui)).toBe('3.12.1')
+  expect(await labelOf(ui, 'mr-12')).toBe('☐ !12 Connexion · alice · PROJ-12')
+  await ui.unmount()
+})
+
+test('a pane the app restores with its saved run reopens on that run', async ($, on) => {
+  const w = world(on, { [storeKey(ROOT)]: planned }, { isRestored: true })
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  await w.clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await labelOf(ui, 'execute')).toBe('Vérifier')
+  await ui.unmount()
+})
+
+test('no pane shown at start: nothing is loaded', async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  await w.clock.settle()
+  expect(w.lines.some(line => line.startsWith('git fetch') || line.startsWith('glab'))).toBe(false)
+})
+
+test('a pane drawn but never filled loads on the first choice', { options: PREPRODS }, async ($, on) => {
+  const w = world(on, {}, { tags: { main: '3.12.2\n', all: '3.12.2\n3.13.0-rc0\n3.13.0-rc1\n' } })
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.select({ key: 'path', value: 'preprod' })
+  expect(w.lines).toContain(BRANCH_FETCH)
+  expect(await tagOf(ui)).toBe('3.13.0-rc2')
+  await ui.unmount()
+})
+
+test('preprod chosen during the fetch gets its tag from the tags once read', { options: PREPRODS }, async ($, on) => {
+  const { gate, release } = gated()
+  const w = world(on, {}, { gate, tags: { main: '3.12.2\n', all: '3.12.2\n3.13.0-rc0\n3.13.0-rc1\n' } })
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  const opening = $.command.run({ command: 'ez-flow', args: '' } as CommandRunInput)
+  await until(() => w.lines.includes(BRANCH_FETCH))
+  expect(w.lines.filter(line => line === BRANCH_FETCH).length).toBeGreaterThan(0)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.select({ key: 'path', value: 'preprod' })
+  expect(await ui.find({ type: 'Input', key: 'tag' })).toBeUndefined()
+  release()
+  await opening
+  expect(await tagOf(ui)).toBe('3.13.0-rc2')
+  expect(await infoOf(ui, 'sum-tag')).toBe('🏷️ Tag : 3.13.0-rc2')
   await ui.unmount()
 })
 

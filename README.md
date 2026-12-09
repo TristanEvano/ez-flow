@@ -9,9 +9,9 @@ Trois parcours :
 
 | Parcours | Part de | Arrive sur |
 |---|---|---|
-| Hotfix → production | `main` | `main` et `develop`, tag posé, branche supprimée |
-| Release → production | `develop` | `main` et `develop`, tag posé, branche supprimée |
-| Release → preprod | une branche de preprod | la branche de preprod, tag `-rcN` ; jamais mergée vers `main` ni `develop`, jamais supprimée |
+| 🔥 Hotfix → production | `main` | `main` et `develop`, tag posé, branche supprimée |
+| 🚀 Release → production | `develop` | `main` et `develop`, tag posé, branche supprimée |
+| 👷 Release → preprod | une branche de preprod | la branche de preprod, tag `-rcN` ; jamais mergée vers `main` ni `develop`, jamais supprimée |
 
 ## Prérequis
 
@@ -61,7 +61,7 @@ d'après ceux du dessus :
    reproposé à chaque changement de parcours, modifiable ; un tag déjà existant est refusé.
 3. **MR** : les MR ouvertes, approuvées et mergeables qui visent `main` ou `develop`, à cocher (filtre par titre,
    branche ou ticket). Les MR venant d'un fork ne sont pas proposées.
-4. **Résumé**, puis **Lancer** (grisé tant qu'un champ est en erreur ou en chargement).
+4. **Résumé** (branche, tag, MR, état Jira, label), puis **Lancer** (grisé tant qu'un champ est en erreur ou en chargement).
 5. **Étapes**, regroupées (Préparation, MR, Livraison, Suivi) avec un compteur : le bouton de l'étape courante porte
    son action (**Créer la branche**, **Merger !15**, **Poser le tag**…). Une étape en échec se relance avec
    **Reprendre**.

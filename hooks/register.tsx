@@ -15,9 +15,9 @@ import type { Draft, Kind, Mr, Run, Step, StepState } from '../types'
 const PANE = 'ez-flow'
 const TITLE = 'ez-flow'
 const PATHS: Array<{ kind: Kind; label: string }> = [
-  { kind: 'hotfix', label: 'Hotfix → production' },
-  { kind: 'release', label: 'Release → production' },
-  { kind: 'preprod', label: 'Release → preprod' },
+  { kind: 'hotfix', label: '🔥 Hotfix → production' },
+  { kind: 'release', label: '🚀 Release → production' },
+  { kind: 'preprod', label: '👷 Release → preprod' },
 ]
 const PREPROD_HINT = 'Réglez les branches de preprod (/plugin configure ez-flow@claude-mods)'
 const STATE_LABEL: Record<StepState, string> = {
@@ -26,6 +26,13 @@ const STATE_LABEL: Record<StepState, string> = {
   done: '✓',
   failed: 'en échec',
   conflict: 'en échec',
+}
+const STATE_COLOR: Record<StepState, 'success' | 'error' | undefined> = {
+  todo: undefined,
+  running: undefined,
+  done: 'success',
+  failed: 'error',
+  conflict: 'error',
 }
 const NO_PROJECT = 'Projet GitLab introuvable'
 const NO_REPO = "Dossier hors d'un dépôt git"
@@ -82,7 +89,11 @@ let config: Config = readConfig({})
 let detected: Config | null = null
 let cwd = ''
 let root: string | null = null
-let known: { main: string[]; all: string[] } = { main: [], all: [] }
+type Tags = { main: string[]; all: string[]; isRead: boolean }
+
+let known: Tags = { main: [], all: [], isRead: false }
+// The pane filled once this session (by /ez-flow, a restored pane, or a form action that found it empty).
+let hasLoaded = false
 // Taken before any await: two presses in a row never run two actions (the busy atom only draws).
 let isLocked = false
 // The latest MR list asked for: an older answer arriving after it is dropped.
@@ -121,7 +132,7 @@ async function setDraft($: EngineInterface, patch: Partial<Draft>): Promise<void
 async function startOver($: EngineInterface, setup: string | null): Promise<void> {
   await update($, current, () => null)
   await update($, isAbandoning, () => false)
-  await update($, draft, () => ({ ...EMPTY, setup, isFetching: setup === null }))
+  await update($, draft, () => ({ ...EMPTY, ...proposal(EMPTY.kind), setup, isFetching: setup === null }))
   if (setup !== null) return
   await refreshTags($)
   await loadMrs($)
@@ -136,6 +147,7 @@ async function glabProblem($: EngineInterface, repo: string): Promise<string | n
 
 // Fills the pane once open: the saved run, else the form.
 async function loadPane($: EngineInterface): Promise<void> {
+  hasLoaded = true
   const repo = await rootOf($)
   if (repo === null) return startOver($, NO_REPO)
   const saved = await loadRun($, repo)
@@ -144,19 +156,37 @@ async function loadPane($: EngineInterface): Promise<void> {
   await update($, current, () => saved)
 }
 
+// A pane drawn but never filled (restored at start) is filled first; false when a saved run shows instead.
+async function ensureLoaded($: EngineInterface): Promise<boolean> {
+  if (!hasLoaded) await loadPane($)
+  return (await read($, current)) === null
+}
+
+// The ez-flow pane shown already (restored by the app at start).
+async function isPaneShown($: EngineInterface): Promise<boolean> {
+  const panes = await $.ui.panes().catch(() => [])
+  return panes.some(pane => pane.id === PANE && pane.isShown)
+}
+
+// A restored pane filled off the session's start, which never waits for glab or the fetch.
+async function loadRestored($: EngineInterface): Promise<void> {
+  if (!hasLoaded && (await isPaneShown($))) await loadPane($)
+}
+
 function isOffered(kind: Kind): boolean {
   return kind !== 'preprod' || config.preprods.length > 0
 }
 
-// The tag proposed for the path, with its error.
+// The tag proposed for the path, with its error; none until the tags are read.
 function proposal(kind: Kind): Partial<Draft> {
+  if (!known.isRead) return { tag: '', tagError: null }
   const tag = proposeTag(kind, known.main, known.all)
   return { tag, tagError: checkTag(kind, tag, known.all) }
 }
 
 // The tag is still the one proposed from the tags known before (or none): nobody typed it.
-function isUntouched(value: Draft, before: { main: string[]; all: string[] }): boolean {
-  return value.tag === '' || value.tag === proposeTag(value.kind, before.main, before.all)
+function isUntouched(value: Draft, before: Tags): boolean {
+  return value.tag === '' || !before.isRead || value.tag === proposeTag(value.kind, before.main, before.all)
 }
 
 // Fetch then tags; once read, the tag is proposed again unless typed in the meantime.
@@ -166,7 +196,7 @@ async function refreshTags($: EngineInterface): Promise<void> {
   await setDraft($, { isFetching: true, fetchError: null })
   const before = known
   const fetched = await fetchAll($, repo)
-  if (fetched.ok) known = await tags($, repo, config.mainBranch)
+  if (fetched.ok) known = { ...(await tags($, repo, config.mainBranch)), isRead: true }
   const fetchError = fetched.ok ? null : 'error' in fetched ? fetched.error : 'git fetch'
   await update($, draft, value => {
     const tag = fetched.ok && isUntouched(value, before) ? proposal(value.kind) : {}
@@ -175,15 +205,18 @@ async function refreshTags($: EngineInterface): Promise<void> {
 }
 
 async function retryFetch($: EngineInterface): Promise<void> {
-  if (!isLocked) await refreshTags($)
+  if (isLocked || !hasLoaded) return void (await ensureLoaded($))
+  await refreshTags($)
 }
 
 async function retryMrs($: EngineInterface): Promise<void> {
-  if (!isLocked) await loadMrs($)
+  if (isLocked || !hasLoaded) return void (await ensureLoaded($))
+  await loadMrs($)
 }
 
 async function choosePath($: EngineInterface, value: string): Promise<void> {
   const kind = PATHS.find(path => path.kind === value)?.kind
+  if (!(await ensureLoaded($))) return
   const { setup, fetchError, preprod, kind: shown } = await read($, draft)
   if (isLocked || kind === undefined || kind === shown || setup !== null || !isOffered(kind)) return
   const picked = kind === 'preprod' ? (preprod ?? config.preprods[0] ?? null) : null
@@ -194,7 +227,7 @@ async function choosePath($: EngineInterface, value: string): Promise<void> {
 
 async function choosePreprod($: EngineInterface, branch: string): Promise<void> {
   const preprod = config.preprods.find(one => one.branch === branch) ?? null
-  if (isLocked || preprod === null) return
+  if (!(await ensureLoaded($)) || isLocked || preprod === null) return
   await setDraft($, { preprod, ...proposal('preprod') })
 }
 
@@ -353,8 +386,9 @@ function drawPreprodField($: EngineInterface, v: View): RenderElement {
   return <v.els.Select key="preprod" label="Preprod" options={options} value={value} onSelect={branch => void choosePreprod($, branch)} />
 }
 
-function drawTagField($: EngineInterface, v: View): RenderElement {
+function drawTagField($: EngineInterface, v: View): RenderElement | null {
   const { Box, Input, Text } = v.els
+  if (!known.isRead) return null
   return (
     <Box flexDirection="column">
       <Input key="tag" label="Tag" value={v.draft.tag} onInput={value => void typeTag($, value)} onSubmit={value => void submitTag($, value)} />
@@ -363,9 +397,31 @@ function drawTagField($: EngineInterface, v: View): RenderElement {
   )
 }
 
+const TITLE_MAX = 60
+
 function mrLabel(mr: Mr, isChosen: boolean): string {
   const ticket = mr.ticket === null ? '' : ` · ${mr.ticket}`
   return `${isChosen ? '☑' : '☐'} !${mr.iid} ${mr.title} · ${mr.author}${ticket}`
+}
+
+function shortTitle(title: string): string {
+  return title.length > TITLE_MAX ? `${title.slice(0, TITLE_MAX - 1)}…` : title
+}
+
+// One MR: its box, !iid in bold, the title, author and ticket dimmed; the label names the whole row.
+function drawMrRow($: EngineInterface, v: View, mr: Mr): RenderElement {
+  const { Button, Text } = v.els
+  const isChosen = v.draft.chosen.includes(mr.iid)
+  const ticket = mr.ticket === null ? '' : ` · ${mr.ticket}`
+  const press = v.isBusy ? noop : () => toggleMr($, mr.iid)
+  return (
+    <Button key={`mr-${mr.iid}`} label={mrLabel(mr, isChosen)} dimColor={v.isBusy} onPress={press}>
+      {`${isChosen ? '☑' : '☐'} `}
+      <Text weight="bold">{`!${mr.iid}`}</Text>
+      {` ${shortTitle(mr.title)} `}
+      <Text dimColor>{`· ${mr.author}${ticket}`}</Text>
+    </Button>
+  )
 }
 
 function drawMrField($: EngineInterface, v: View): RenderElement {
@@ -380,36 +436,62 @@ function drawMrField($: EngineInterface, v: View): RenderElement {
       {v.draft.mrError !== null && button(v, 'retry-mrs', 'Réessayer', () => retryMrs($))}
       {v.draft.isLoadingMrs && <Text dimColor>…</Text>}
       {isEmpty && <Text dimColor>Aucune MR approuvée et mergeable</Text>}
-      {shown.map(mr => button(v, `mr-${mr.iid}`, mrLabel(mr, v.draft.chosen.includes(mr.iid)), () => toggleMr($, mr.iid)))}
+      <Box flexDirection="column" gap={1}>
+        {shown.map(mr => drawMrRow($, v, mr))}
+      </Box>
     </Box>
   )
 }
 
-function summaryLines(value: Draft, kind: Kind): string[] {
-  if (kind === 'preprod' && value.preprod === null) return []
+function drawInfo(v: View, key: string, name: string, value: string, color?: 'success'): RenderElement {
+  const { Box, Text } = v.els
+  return (
+    <Box key={key} flexDirection="row" gap={1}>
+      <Text>{name}</Text>
+      <Text weight="bold" color={color}>
+        {value}
+      </Text>
+    </Box>
+  )
+}
+
+function drawSummaryMrs(v: View, mrs: Mr[]): RenderElement {
+  const { Box, Text } = v.els
+  if (mrs.length === 0) return drawInfo(v, 'sum-mrs', '🔀 MR :', 'aucune')
+  return (
+    <Box key="sum-mrs" flexDirection="column">
+      <Text>{`🔀 MR (${mrs.length}) :`}</Text>
+      <Box flexDirection="column" paddingLeft={3}>
+        {mrs.map(mr => (
+          <Box flexDirection="row" gap={1}>
+            <Text weight="bold">{`!${mr.iid}`}</Text>
+            <Text wrap="truncate-end">{mr.title}</Text>
+          </Box>
+        ))}
+      </Box>
+    </Box>
+  )
+}
+
+// Live: branch, tag (green once valid), MRs, Jira status, preprod label.
+function drawSummary(v: View, kind: Kind): RenderElement | null {
+  const { Box, Text } = v.els
+  const value = v.draft
+  if (kind === 'preprod' && value.preprod === null) return null
   const cfg = detected ?? config
   const preview = planRun(kind, withRc(kind, value.tag), chosenMrs(value), cfg, value.preprod, 0)
-  const mrs = preview.mrs.map(mr => `MR : !${mr.iid} ${mr.title}`)
   const statuses = kind === 'preprod' ? cfg.preprodStatus : cfg.prodStatus
   const hasJira = preview.steps.some(one => one.id === 'jira')
   const label = value.preprod?.label ?? ''
-  return [
-    `Branche : ${preview.branch}`,
-    ...(mrs.length > 0 ? mrs : ['MR : aucune']),
-    `Tag : ${preview.tag}`,
-    ...(hasJira ? [`Jira : ${statuses.at(-1) ?? ''}`] : []),
-    ...(kind === 'preprod' && label !== '' ? [`Label : ${label}`] : []),
-  ]
-}
-
-function drawSummary(v: View, kind: Kind): RenderElement {
-  const { Box, Text } = v.els
+  const tagColor = canLaunch(value) ? 'success' : undefined
   return (
-    <Box flexDirection="column">
-      <Text weight="semibold">Résumé</Text>
-      {summaryLines(v.draft, kind).map(line => (
-        <Text>{line}</Text>
-      ))}
+    <Box flexDirection="column" marginTop={1}>
+      <Text weight="bold">Résumé</Text>
+      {drawInfo(v, 'sum-branch', '🌿 Branche :', preview.branch)}
+      {drawInfo(v, 'sum-tag', '🏷️ Tag :', preview.tag, tagColor)}
+      {drawSummaryMrs(v, preview.mrs)}
+      {hasJira && drawInfo(v, 'sum-jira', '🎫 Jira :', statuses.at(-1) ?? '')}
+      {kind === 'preprod' && label !== '' && drawInfo(v, 'sum-label', '🔖 Label :', label)}
     </Box>
   )
 }
@@ -474,7 +556,9 @@ function drawStep($: EngineInterface, v: View, run: Run, step: Step, isCurrent: 
   const { Box, Text } = v.els
   return (
     <Box flexDirection="column">
-      <Text weight={isCurrent ? 'semibold' : 'regular'}>{`${step.label} · ${STATE_LABEL[step.state]}`}</Text>
+      <Text weight={isCurrent ? 'semibold' : 'regular'} color={STATE_COLOR[step.state]}>
+        {`${step.label} · ${STATE_LABEL[step.state]}`}
+      </Text>
       {step.detail !== null && <Text dimColor>{step.detail}</Text>}
       {isCurrent && drawActions($, v, run, step)}
     </Box>
@@ -518,7 +602,7 @@ function endLines(run: Run): string[] {
   const branches = run.kind === 'preprod' ? run.branch : `${run.branch} → ${config.mainBranch}, ${config.developBranch}`
   const moved = run.moved.filter(one => one.to !== null).map(one => `${one.key} : ${one.from} → ${one.to}`)
   const unchanged = run.moved.filter(one => one.to === null).map(one => `${one.key} : ${one.from} (inchangé)`)
-  return [`Tag : ${run.tag}`, `Branches : ${branches}`, ...moved, ...unchanged]
+  return [pathLabel(run.kind), `Tag : ${run.tag}`, `Branches : ${branches}`, ...moved, ...unchanged]
 }
 
 function drawBusiness($: EngineInterface, v: View, run: Run): RenderElement {
@@ -559,6 +643,7 @@ export const register: Register = (on, options) => {
   config = readConfig(options as Readonly<Record<string, unknown>>)
   detected = null
   root = null
+  hasLoaded = false
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -567,7 +652,9 @@ export const register: Register = (on, options) => {
     await update($, busy, () => false)
     await update($, isAbandoning, () => false)
     await update($, draft, () => EMPTY)
+    hasLoaded = false
     await $.command.register({ name: 'ez-flow', description: 'Guide un hotfix ou une release gitflow, étape par étape' })
+    $.clock.after(0, () => void loadRestored($).catch(() => undefined))
     return started
   })
 

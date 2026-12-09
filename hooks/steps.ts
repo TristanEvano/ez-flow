@@ -35,6 +35,8 @@ export type Run = {
   // Why Claude did not write the business changelog (end screen); absent from runs saved before it.
   businessError?: string | null
   mrUrl: string | null
+  // Commit the tag goes on: the merge pushed to main, or the preprod branch's last push; absent from runs saved before it.
+  tagAt?: string
   worktree: string | null
   moved: Array<{ key: string; from: string; to: string | null }>
   startedAt: number

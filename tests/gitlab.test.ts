@@ -52,11 +52,34 @@ test('candidates keeps only the approved, mergeable MR, each read alone', async 
     ['merge_requests/2/approvals', json({ approved: false })],
     ['merge_requests/3/approvals', json({ approved: true })],
   ])
-  const found = await candidates(engine, ROOT, 7, cfg)
+  const found = await candidates(engine, ROOT, 7, cfg, 'release')
   expect(found.error).toBeNull()
   expect(found.mrs.map(mr => mr.iid)).toEqual([1])
   expect(found.mrs[0]?.ticket).toBe('PROJ-1')
   expect(calls.some(call => call.line === 'glab api projects/7/merge_requests/1')).toBe(true)
+})
+
+test('candidates of a hotfix lists only the MRs towards main', async () => {
+  const { engine, calls } = world([
+    ['target_branch=main&per_page=100&page=1', json([raw(1, 'mergeable')])],
+    ['merge_requests/1', json({ ...raw(1, 'mergeable'), sha: 'abc1234' })],
+    ['merge_requests/1/approvals', json({ approved: true })],
+  ])
+  const found = await candidates(engine, ROOT, 7, cfg, 'hotfix')
+  expect(found.mrs.map(mr => [mr.iid, mr.sha])).toEqual([[1, 'abc1234']])
+  expect(calls.some(call => call.line.includes('target_branch=develop'))).toBe(false)
+})
+
+test('candidates leaves out an MR from a gitflow branch', async () => {
+  const { engine } = world([
+    ['target_branch=main&per_page=100&page=1', json([raw(1, 'mergeable'), raw(2, 'mergeable')])],
+    ['target_branch=develop&per_page=100&page=1', json([])],
+    ['merge_requests/1', json(raw(1, 'mergeable'))],
+    ['merge_requests/2', json({ ...raw(2, 'mergeable'), source_branch: 'develop' })],
+    ['merge_requests/1/approvals', json({ approved: true })],
+    ['merge_requests/2/approvals', json({ approved: true })],
+  ])
+  expect((await candidates(engine, ROOT, 7, cfg, 'release')).mrs.map(mr => mr.iid)).toEqual([1])
 })
 
 test('candidates leaves out an MR from a fork', async () => {
@@ -68,17 +91,17 @@ test('candidates leaves out an MR from a fork', async () => {
     ['merge_requests/1/approvals', json({ approved: true })],
     ['merge_requests/2/approvals', json({ approved: true })],
   ])
-  const found = await candidates(engine, ROOT, 7, cfg)
+  const found = await candidates(engine, ROOT, 7, cfg, 'release')
   expect(found).toMatchObject({ error: null })
   expect(found.mrs.map(mr => mr.iid)).toEqual([1])
 })
 
 test('candidates: a failed list gives the error, no MR', async () => {
   const { engine } = world([['target_branch=main&per_page=100&page=1', ran('', 1, 'HTTP 502 Bad Gateway')]])
-  expect(await candidates(engine, ROOT, 7, cfg)).toEqual({ mrs: [], error: 'GitLab : HTTP 502 Bad Gateway' })
+  expect(await candidates(engine, ROOT, 7, cfg, 'release')).toEqual({ mrs: [], error: 'GitLab : HTTP 502 Bad Gateway' })
   const expired = world([['target_branch=main&per_page=100&page=1', ran('', 1, 'HTTP 401 Unauthorized')]])
   const host = readConfig({ gitlabHost: 'gitlab.example.com' })
-  expect((await candidates(expired.engine, ROOT, 7, host)).error).toBe(
+  expect((await candidates(expired.engine, ROOT, 7, host, 'release')).error).toBe(
     "glab n'est pas connecté à gitlab.example.com : glab auth login --hostname gitlab.example.com",
   )
 })
@@ -92,7 +115,7 @@ test('candidates: an MR that cannot be read again is counted, the others kept', 
     ['merge_requests/1/approvals', json({ approved: true })],
     ['merge_requests/2/approvals', json({ approved: true })],
   ])
-  const found = await candidates(engine, ROOT, 7, cfg)
+  const found = await candidates(engine, ROOT, 7, cfg, 'release')
   expect(found.mrs.map(mr => mr.iid)).toEqual([1])
   expect(found.error).toBe('1 MR non relue : HTTP 500 Internal Server Error')
 })
@@ -113,7 +136,7 @@ test('candidates reads 6 MRs at a time at most', async () => {
     return line.endsWith('/approvals') ? json({ approved: true }) : json(raw(Number(line.split('/').pop()), 'mergeable'))
   }
   const engine = { process: { run } } as unknown as EngineInterface
-  const found = await candidates(engine, ROOT, 7, cfg)
+  const found = await candidates(engine, ROOT, 7, cfg, 'release')
   expect(found.mrs.length).toBe(20)
   expect(most).toBeGreaterThan(1)
   expect(most <= 12).toBe(true)

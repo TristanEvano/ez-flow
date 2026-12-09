@@ -32,20 +32,41 @@ test('MR read from the GitLab API', () => {
     ticket: 'PROJ-12',
   })
   expect(toMr({ ...raw, description: 'a\r\nb\rc' })?.description).toBe('a\nb\nc')
+  expect(toMr({ ...raw, sha: '0123abcd' })?.sha).toBe('0123abcd')
+  expect(toMr({ ...raw, sha: '--exec=x' })).not.toHaveProperty('sha')
   expect(toMr(null)).toBeNull()
   expect(toMr({ ...raw, iid: '12' })).toBeNull()
   expect(toMr({ ...raw, source_branch: undefined })).toBeNull()
 })
 
 test('candidates', () => {
-  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'develop' }
-  expect(isCandidate(ok, true, readConfig({}))).toBe(true)
-  expect(isCandidate({ ...ok, target_branch: 'main' }, true, readConfig({}))).toBe(true)
-  expect(isCandidate(ok, false, readConfig({}))).toBe(false)
-  expect(isCandidate({ ...ok, state: 'merged' }, true, readConfig({}))).toBe(false)
-  expect(isCandidate({ ...ok, detailed_merge_status: 'conflict' }, true, readConfig({}))).toBe(false)
-  expect(isCandidate({ ...ok, draft: true }, true, readConfig({}))).toBe(false)
-  expect(isCandidate({ ...ok, target_branch: 'feature/x' }, true, readConfig({}))).toBe(false)
+  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'develop', source_branch: 'feature/x' }
+  expect(isCandidate(ok, true, readConfig({}), 'release')).toBe(true)
+  expect(isCandidate({ ...ok, target_branch: 'main' }, true, readConfig({}), 'release')).toBe(true)
+  expect(isCandidate(ok, false, readConfig({}), 'release')).toBe(false)
+  expect(isCandidate({ ...ok, state: 'merged' }, true, readConfig({}), 'release')).toBe(false)
+  expect(isCandidate({ ...ok, detailed_merge_status: 'conflict' }, true, readConfig({}), 'release')).toBe(false)
+  expect(isCandidate({ ...ok, draft: true }, true, readConfig({}), 'release')).toBe(false)
+  expect(isCandidate({ ...ok, target_branch: 'feature/x' }, true, readConfig({}), 'release')).toBe(false)
+})
+
+test('a hotfix carries only MRs towards main, a release those towards main or develop', () => {
+  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'main', source_branch: 'feature/x' }
+  const config = readConfig({})
+  expect(isCandidate(ok, true, config, 'hotfix')).toBe(true)
+  expect(isCandidate({ ...ok, target_branch: 'develop' }, true, config, 'hotfix')).toBe(false)
+  expect(isCandidate({ ...ok, target_branch: 'develop' }, true, config, 'release')).toBe(true)
+  expect(isCandidate({ ...ok, target_branch: 'develop' }, true, config, 'preprod')).toBe(true)
+})
+
+test('an MR whose source is a gitflow branch is never a candidate', () => {
+  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'main', source_branch: 'feature/x' }
+  const config = readConfig({ preprods: 'feature/deploy-preprod=Preprod 1', hotfixPrefix: 'hf-', releasePrefix: 'rel/' })
+  for (const source of ['develop', 'main', 'feature/deploy-preprod', 'hf-3.12.1', 'rel/3.13.0']) {
+    expect(isCandidate({ ...ok, source_branch: source }, true, config, 'release')).toBe(false)
+  }
+  expect(isCandidate({ ...ok, source_branch: 'feature/deploy-preprod-2' }, true, config, 'release')).toBe(true)
+  expect(isCandidate({ ...ok, source_branch: 'hotfix/3.12.1' }, true, config, 'release')).toBe(true)
 })
 
 test('filter', () => {

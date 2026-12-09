@@ -59,8 +59,9 @@ d'après ceux du dessus :
 1. **Parcours** : hotfix (présélectionné), release ou preprod ; **Preprod** : la branche de preprod, en preprod seulement.
 2. **Tag** : proposé d'après les tags d'`origin` (patch pour un hotfix, mineure pour une release, `-rcN` en preprod),
    reproposé à chaque changement de parcours, modifiable ; un tag déjà existant est refusé.
-3. **MR** : les MR ouvertes, approuvées et mergeables qui visent `main` ou `develop`, à cocher (filtre par titre,
-   branche ou ticket). Les MR venant d'un fork ne sont pas proposées.
+3. **MR** : les MR ouvertes, approuvées et mergeables qui visent `main` (hotfix) ou `main` et `develop` (release,
+   preprod), à cocher (filtre par titre, branche ou ticket). Les MR venant d'un fork, ou dont la branche source est
+   `main`, `develop`, une branche de preprod, de hotfix ou de release, ne sont pas proposées.
 4. **Résumé** (branche, tag, MR, état Jira, label), puis **Lancer** (grisé tant qu'un champ est en erreur ou en chargement).
 5. **Étapes**, regroupées (Préparation, MR, Livraison, Suivi) avec un compteur : le bouton de l'étape courante porte
    son action (**Créer la branche**, **Merger !15**, **Poser le tag**…). Une étape en échec se relance avec
@@ -102,7 +103,8 @@ continue que si le merge a bien été commité.
 
 La progression est enregistrée avant et après chaque étape : après un redémarrage, `/ez-flow` rouvre le parcours sur
 l'étape où il s'était arrêté. **Abandonner** (deux appuis) efface le parcours enregistré et retire le worktree, sans
-défaire ce qui a déjà été poussé.
+défaire ce qui a déjà été poussé. Au second appui, un message liste ce qui reste à nettoyer : la branche du parcours
+sur `origin` et les MR redirigées vers elle.
 
 ## Pour les autres mods
 
@@ -115,8 +117,12 @@ s'en sert.
 
 - Une branche protégée par une règle au nom exact et par un joker plus permissif est jugée d'après la règle au nom
   exact.
-- Un push d'un tiers sur `main` ou `develop` entre deux étapes fait échouer l'étape suivante (push refusé) : relancez
-  le parcours.
+- Chaque merge et la pose du tag relisent d'abord leurs branches sur `origin` : un push d'un tiers arrivé juste après
+  fait refuser le push de l'étape, que **Reprendre** rejoue sur l'état à jour.
+- Une MR qui a changé depuis le lancement (nouveau commit, fermée, repassée en brouillon ou plus approuvée) arrête son
+  étape ; un nouveau commit est mergé à l'appui suivant, une fois la MR vérifiée.
+- Un tag abandonné ne se relance pas tant que sa branche existe sur `origin` ; au second appui sur **Abandonner**, un
+  message liste la branche et les MR redirigées à nettoyer.
 - L'étape de vérification contrôle que `origin/main` et `origin/develop` existent ; tout part de leur état distant
   après le `fetch`.
 

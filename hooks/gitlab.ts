@@ -6,7 +6,8 @@ import type { Config } from './config'
 import type { Done } from './git'
 import { errorLine } from './git'
 import type { Mr } from './mrs'
-import { canPush, isCandidate, toMr } from './mrs'
+import { canPush, isCandidate, targetsOf, toMr } from './mrs'
+import type { Kind } from './version'
 
 type Glab = { ok: boolean; out: string; err: string }
 type Json = Record<string, unknown>
@@ -81,7 +82,7 @@ async function list($: EngineInterface, root: string, path: string): Promise<{ i
 type Reread = { mr: Mr | null; err: string | null }
 
 // The MR read alone (the list's merge status is often still unchecked), kept if isCandidate and not from a fork.
-async function candidate($: EngineInterface, root: string, project: number, iid: unknown, config: Config): Promise<Reread> {
+async function candidate($: EngineInterface, root: string, project: number, iid: unknown, config: Config, kind: Kind): Promise<Reread> {
   if (typeof iid !== 'number') return { mr: null, err: null }
   const base = `projects/${project}/merge_requests/${iid}`
   const read = await glab($, root, ['api', base])
@@ -93,38 +94,40 @@ async function candidate($: EngineInterface, root: string, project: number, iid:
     draft: raw.draft === true || raw.work_in_progress === true,
     detailed_merge_status: String(raw.detailed_merge_status ?? ''),
     target_branch: String(raw.target_branch ?? ''),
+    source_branch: String(raw.source_branch ?? ''),
   }
   const isOwn = raw.source_project_id === project
-  const mr = isOwn && isCandidate(status, object(approvals.out)?.approved === true, config) ? toMr(raw) : null
+  const mr = isOwn && isCandidate(status, object(approvals.out)?.approved === true, config, kind) ? toMr(raw) : null
   return { mr, err: null }
 }
 
 // Each MR read again, REREADS at a time (two glab calls each), in the list's order.
-async function reread($: EngineInterface, root: string, project: number, listed: Json[], config: Config): Promise<Reread[]> {
+async function reread($: EngineInterface, root: string, project: number, listed: Json[], config: Config, kind: Kind): Promise<Reread[]> {
   const found: Reread[] = []
   for (let at = 0; at < listed.length; at += REREADS) {
     const batch = listed.slice(at, at + REREADS)
-    found.push(...(await Promise.all(batch.map(raw => candidate($, root, project, raw.iid, config)))))
+    found.push(...(await Promise.all(batch.map(raw => candidate($, root, project, raw.iid, config, kind)))))
   }
   return found
 }
 
-// Open MRs towards main and develop, approved and mergeable; error says what could not be read.
+// Open MRs towards the path's targets, approved and mergeable; error says what could not be read.
 export async function candidates(
   $: EngineInterface,
   root: string,
   project: number,
   config: Config,
+  kind: Kind,
 ): Promise<{ mrs: Mr[]; error: string | null }> {
   const listed: Json[] = []
-  for (const target of [config.mainBranch, config.developBranch]) {
+  for (const target of targetsOf(kind, config)) {
     const path = `projects/${project}/merge_requests?state=opened&target_branch=${encodeURIComponent(target)}`
     const page = await list($, root, path)
     if (page.err !== null) return { mrs: [], error: glabSetup(page.err, config.gitlabHost) ?? `GitLab : ${errorLine(page.err)}` }
     listed.push(...page.items)
   }
   const open = listed.filter(raw => raw.draft !== true && raw.work_in_progress !== true)
-  const found = await reread($, root, project, open, config)
+  const found = await reread($, root, project, open, config, kind)
   const failures = found.filter(one => one.err !== null)
   const mrs = found.map(one => one.mr).filter((mr): mr is Mr => mr !== null)
   const error = failures.length > 0 ? `${failures.length} MR non ${failures.length > 1 ? 'relues' : 'relue'} : ${errorLine(failures[0]?.err ?? '')}` : null

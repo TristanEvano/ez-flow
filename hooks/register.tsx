@@ -7,7 +7,7 @@ import { errorLine, fetchAll, repoRoot, tags } from './git'
 import { candidates, glab, glabSetup, projectId } from './gitlab'
 import { detectJira } from './jira'
 import { matchesFilter } from './mrs'
-import { askConflictFix, dropRun, loadRun, runStep, saveRun, writeChangelog } from './run'
+import { askConflictFix, dropRun, leftovers, loadRun, runStep, saveRun, writeChangelog } from './run'
 import { isFinished, nextStep, planRun, setStep } from './steps'
 import { checkTag, parseTag, proposeTag, rcFor } from './version'
 import type { Draft, Kind, Mr, Run, Step, StepState } from '../types'
@@ -36,6 +36,7 @@ const STATE_COLOR: Record<StepState, 'success' | 'error' | undefined> = {
 }
 const NO_PROJECT = 'Projet GitLab introuvable'
 const NO_REPO = "Dossier hors d'un dépôt git"
+const LEFTOVERS_MS = 15_000
 const GROUPS = ['Préparation', 'MR', 'Livraison', 'Suivi']
 const GROUP_OF: Record<string, string> = {
   check: 'Préparation',
@@ -254,7 +255,7 @@ async function loadCandidates($: EngineInterface): Promise<{ mrs: Mr[]; error: s
   const repo = await rootOf($)
   const project = repo === null ? null : await projectId($, repo)
   if (repo === null || project === null) return { mrs: [], error: NO_PROJECT }
-  return candidates($, repo, project, config)
+  return candidates($, repo, project, config, (await read($, draft)).kind)
 }
 
 // The MR list again; the MRs checked stay checked while they are still listed.
@@ -340,9 +341,22 @@ async function forgetRun($: EngineInterface): Promise<void> {
   await startOver($, null)
 }
 
+// Like forgetRun, what the run leaves on origin and GitLab told in a toast for the user to tidy.
+async function abandonRun($: EngineInterface): Promise<void> {
+  if (isLocked) return
+  await guarded($, async () => {
+    const repo = await rootOf($)
+    const run = await read($, current)
+    const notice = repo === null || run === null ? null : await leftovers($, repo, run)
+    await dropSaved($)
+    if (notice !== null) $.ui.toast(notice, { timeoutMs: LEFTOVERS_MS })
+  })
+  await startOver($, null)
+}
+
 async function abandon($: EngineInterface): Promise<void> {
   if (isLocked) return
-  if (await read($, isAbandoning)) return forgetRun($)
+  if (await read($, isAbandoning)) return abandonRun($)
   await update($, isAbandoning, () => true)
 }
 

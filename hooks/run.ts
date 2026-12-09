@@ -10,28 +10,35 @@ import type { Done } from './git'
 import {
   cleanWorktree,
   detachAt,
+  detachOn,
   dropWorktree,
+  errorLine,
   fetchAll,
+  fetchBranches,
   firstLine,
   head,
+  isIn,
   isMergeResolved,
   isUpToDate,
   mergeInto,
   prepareWorktree,
   pushHead,
   pushTag,
+  remoteHas,
   removeWorktree,
   tagHead,
   tags,
 } from './git'
 import { addLabel, createMr, deleteBranch, findMr, glab, projectId, pushRights, retarget, setDescription } from './gitlab'
 import { moveTickets, ticketTitle } from './jira'
+import type { Mr } from './mrs'
 import type { Run, Step, StepId, StepState } from './steps'
 import { isRun, nextStep, setStep, storeKey } from './steps'
 import { checkTag } from './version'
 
 type Ctx = { root: string; run: Run; config: Config }
-type Merge = { source: string; target: string }
+// from: what is merged, the MR's head seen in the form or origin/<source>.
+type Merge = { source: string; target: string; from: string }
 type Ended = { state: StepState; detail: string | null; patch?: Partial<Run> }
 
 const DONE: Ended = { state: 'done', detail: null }
@@ -116,17 +123,22 @@ async function isResumable($: EngineInterface, ctx: Ctx, step: Step): Promise<bo
 
 // What a step merges; null for a step without a merge.
 function mergeOf(run: Run, config: Config, id: StepId): Merge | null {
-  if (id.startsWith('mr:')) return { source: mrOf(run, id).sourceBranch, target: run.branch }
-  if (id === 'merge-main') return { source: run.branch, target: config.mainBranch }
-  return id === 'merge-develop' ? { source: run.branch, target: config.developBranch } : null
+  const from = `origin/${run.branch}`
+  if (id.startsWith('mr:')) return mrMerge(mrOf(run, id), run.branch)
+  if (id === 'merge-main') return { source: run.branch, target: config.mainBranch, from }
+  return id === 'merge-develop' ? { source: run.branch, target: config.developBranch, from } : null
 }
 
-// HEAD detached: the worktree holds this merge under way (HEAD on origin/<target>, MERGE_HEAD on origin/<source>)
+function mrMerge(mr: Mr, target: string): Merge {
+  return { source: mr.sourceBranch, target, from: mr.sha ?? `origin/${mr.sourceBranch}` }
+}
+
+// HEAD detached: the worktree holds this merge under way (HEAD on origin/<target>, MERGE_HEAD on what is merged)
 // or committed and not pushed (its parents on them). Ahead of origin/<target> alone would also match the previous step's head.
 async function holdsMerge($: EngineInterface, wt: string, merge: Merge): Promise<boolean> {
   const isUnderWay = (await commitOf($, wt, 'MERGE_HEAD')) !== null
   const [base, other] = isUnderWay ? ['HEAD', 'MERGE_HEAD'] : ['HEAD^1', 'HEAD^2']
-  return (await isSame($, wt, base, `origin/${merge.target}`)) && (await isSame($, wt, other, `origin/${merge.source}`))
+  return (await isSame($, wt, base, `origin/${merge.target}`)) && (await isSame($, wt, other, merge.from))
 }
 
 async function isSame($: EngineInterface, wt: string, one: string, other: string): Promise<boolean> {
@@ -155,7 +167,7 @@ async function resume($: EngineInterface, ctx: Ctx, step: Step): Promise<Ended> 
 // What follows a step's merge: push, then label (preprod) or branch deletion (prod).
 async function afterMerge($: EngineInterface, ctx: Ctx, id: StepId, wt: string): Promise<Ended> {
   const { run, config } = ctx
-  if (id === 'merge-main') return ended(await pushHead($, wt, config.mainBranch))
+  if (id === 'merge-main') return withHead($, wt, await pushHead($, wt, config.mainBranch))
   if (id === 'merge-develop') return ended(await pushHead($, wt, config.developBranch))
   const project = await projectId($, ctx.root)
   if (project === null) return failed(NO_PROJECT)
@@ -163,7 +175,13 @@ async function afterMerge($: EngineInterface, ctx: Ctx, id: StepId, wt: string):
   const tidy = run.kind === 'preprod'
     ? [() => addLabel($, ctx.root, project, mr.iid, run.preprod?.label ?? '')]
     : [() => waitMerged($, ctx.root, project, mr), () => deleteBranch($, ctx.root, project, mr.sourceBranch)]
-  return ended(await chain([() => pushHead($, wt, run.branch), ...tidy]))
+  const done = await chain([() => pushHead($, wt, run.branch), ...tidy])
+  return run.kind === 'preprod' ? withHead($, wt, done) : ended(done)
+}
+
+// A push to the branch the tag goes on: the commit pushed kept, the tag put on it and on nothing a third party pushed since.
+async function withHead($: EngineInterface, wt: string, done: Done): Promise<Ended> {
+  return done.ok ? { ...DONE, patch: { tagAt: await head($, wt) } } : ended(done)
 }
 
 // GitLab marks a moved MR merged a moment after the push: its branch is deleted only then, or kept.
@@ -191,9 +209,9 @@ function mrOf(run: Run, id: StepId): Run['mrs'][number] {
   return mr
 }
 
-// The run's worktree, prepared again (reused as it stands) when the run has none.
+// The run's worktree: reused as it stands while git lists it, made again when gone.
 async function worktreeOf($: EngineInterface, ctx: Ctx): Promise<string> {
-  return ctx.run.worktree ?? prepareWorktree($, ctx.root, ctx.run.tag, ctx.config.mainBranch)
+  return prepareWorktree($, ctx.root, ctx.run.tag, ctx.config.mainBranch)
 }
 
 async function check($: EngineInterface, ctx: Ctx): Promise<Ended> {
@@ -207,8 +225,14 @@ async function check($: EngineInterface, ctx: Ctx): Promise<Ended> {
   const known = (await tags($, root, config.mainBranch)).all
   const tagError = checkTag(run.kind, run.tag, known) ?? (await localTagError($, root, run.tag, known))
   if (tagError !== null) missing.push(tagError)
+  if (run.kind !== 'preprod' && (await isUpToDate($, root, run.branch))) missing.push(branchTaken(run.branch))
   if (run.kind !== 'preprod') missing.push(...(await missingRights($, ctx)))
   return missing.length === 0 ? DONE : failed(missing.join(' ; '))
+}
+
+// A run abandoned and launched again on the same tag would build on the branch it left.
+function branchTaken(branch: string): string {
+  return `${branch} existe déjà sur origin : supprimez-la ou choisissez un autre tag`
 }
 
 // A tag left in the clone by an earlier try, absent from origin: the tag step would stop on it after main is pushed.
@@ -245,7 +269,8 @@ async function preprodBranch($: EngineInterface, ctx: Ctx): Promise<Ended> {
     : [() => cleanWorktree($, wt), () => detachAt($, wt, config.developBranch), () => pushHead($, wt, run.branch)]
   const done = await chain(commands)
   if (!done.ok) return withWorktree(ended(done), wt)
-  return withWorktree(await preprodMrOf($, ctx), wt)
+  const mr = await preprodMrOf($, ctx)
+  return withWorktree({ ...mr, patch: { tagAt: await head($, wt) } }, wt)
 }
 
 // The preprod branch's MR towards develop, opened as a draft when there is none.
@@ -260,16 +285,55 @@ async function preprodMrOf($: EngineInterface, ctx: Ctx): Promise<Ended> {
 }
 
 // Prod: the MR moved onto the run's branch first, so GitLab marks it merged once the push lands.
+// The head seen in the form is merged, once GitLab confirms the MR has not changed since.
 async function mergeMr($: EngineInterface, ctx: Ctx, id: StepId): Promise<Ended> {
   const { run } = ctx
   const mr = mrOf(run, id)
+  const live = await liveMr($, ctx, mr)
+  if ('end' in live) return live.end
+  // An MR merged by an earlier try may have lost its source branch: only the run's branch is fetched then.
+  const fetched = await fetchBranches($, ctx.root, live.isMerged ? [run.branch] : [run.branch, mr.sourceBranch])
+  if (!fetched.ok) return ended(fetched)
   const wt = await worktreeOf($, ctx)
   const done = await chain([
     () => moveOnto($, ctx, mr.iid),
     () => detachAt($, wt, run.branch),
-    () => mergeInto($, wt, mr.sourceBranch, run.branch),
+    () => mergeInto($, wt, mr.sourceBranch, run.branch, mr.sha),
   ])
   return withWorktree(done.ok ? await afterMerge($, ctx, id, wt) : ended(done), wt)
+}
+
+// Goes on while the MR is open, not a draft, approved, its head the one seen in the form (unchecked for runs saved without it).
+// Already merged onto the run's branch: the step's own push, run again. A new head is kept: the next press merges it.
+async function liveMr($: EngineInterface, ctx: Ctx, mr: Mr): Promise<{ isMerged: boolean } | { end: Ended }> {
+  const project = await projectId($, ctx.root)
+  if (project === null) return { end: failed(NO_PROJECT) }
+  const base = `projects/${project}/merge_requests/${mr.iid}`
+  const read = await glab($, ctx.root, ['api', base])
+  if (!read.ok) return { end: failed(`GitLab : ${errorLine(read.err) || 'échec'}`) }
+  const live = jsonObject(read.out)
+  if (live.state === 'merged' && live.target_branch === ctx.run.branch) return { isMerged: true }
+  const approved = await isApproved($, ctx, base, live.target_branch)
+  if (typeof approved === 'string') return { end: failed(approved) }
+  const sha = typeof live.sha === 'string' ? live.sha : ''
+  const isSame = mr.sha === undefined || sha === mr.sha
+  const isDraft = live.draft === true || live.work_in_progress === true
+  if (live.state === 'opened' && !isDraft && approved && isSame) return { isMerged: false }
+  const end = failed(`!${mr.iid} a changé depuis le lancement : vérifiez-la puis relancez l'étape`)
+  return { end: isSame || sha === '' ? end : { ...end, patch: { mrs: withSha(ctx.run.mrs, mr.iid, sha) } } }
+}
+
+// Approval checked before the MR is moved onto the run's branch only: GitLab may judge it again by the new target's rules.
+// A string: GitLab's error.
+async function isApproved($: EngineInterface, ctx: Ctx, base: string, target: unknown): Promise<boolean | string> {
+  if (target === ctx.run.branch) return true
+  const approvals = await glab($, ctx.root, ['api', `${base}/approvals`])
+  if (!approvals.ok) return `GitLab : ${errorLine(approvals.err) || 'échec'}`
+  return jsonObject(approvals.out).approved === true
+}
+
+function withSha(mrs: Mr[], iid: number, sha: string): Mr[] {
+  return mrs.map(one => (one.iid === iid ? { ...one, sha } : one))
 }
 
 // Prod only: the MR's target set to the run's branch; a preprod MR keeps its own.
@@ -293,6 +357,8 @@ function jsonObject(text: string): Record<string, unknown> {
 }
 
 async function mergeBranch($: EngineInterface, ctx: Ctx, target: string, id: StepId): Promise<Ended> {
+  const fetched = await fetchBranches($, ctx.root, [target, ctx.run.branch])
+  if (!fetched.ok) return ended(fetched)
   const wt = await worktreeOf($, ctx)
   const done = await chain([() => detachAt($, wt, target), () => mergeInto($, wt, ctx.run.branch, target)])
   return withWorktree(done.ok ? await afterMerge($, ctx, id, wt) : ended(done), wt)
@@ -322,12 +388,18 @@ async function preprodMr($: EngineInterface, ctx: Ctx): Promise<Ended> {
   return { ...ended(done), patch: { mrUrl: found.webUrl } }
 }
 
-// Prod: on main after its merge; preprod: on the preprod branch's head, the worktree removed when no Jira step follows.
+// Prod: on the merge pushed to main; preprod: on the preprod branch's last push, the worktree removed when no Jira step follows.
+// That commit must still be in origin/<branch>; a run saved without it tags the branch's head.
 async function putTag($: EngineInterface, ctx: Ctx): Promise<Ended> {
   const { run, config } = ctx
-  const wt = await worktreeOf($, ctx)
   const on = run.kind === 'preprod' ? run.branch : config.mainBranch
-  const done = await chain([() => detachAt($, wt, on), () => tagOnHead($, wt, run.tag), () => pushTag($, wt, run.tag)])
+  const fetched = await fetchBranches($, ctx.root, [on])
+  if (!fetched.ok) return ended(fetched)
+  const at = run.tagAt
+  if (at !== undefined && !(await isIn($, ctx.root, at, on))) return failed(`${at.slice(0, 9)} introuvable dans origin/${on}`)
+  const wt = await worktreeOf($, ctx)
+  const detach = () => (at === undefined ? detachAt($, wt, on) : detachOn($, wt, at))
+  const done = await chain([detach, () => tagOnHead($, wt, run.tag), () => pushTag($, wt, run.tag)])
   const isLast = run.kind === 'preprod' && !run.steps.some(one => one.id === 'jira')
   if (!done.ok || !isLast) return withWorktree(ended(done), wt)
   await removeWorktree($, ctx.root, wt)
@@ -364,6 +436,17 @@ async function moveRunTickets($: EngineInterface, ctx: Ctx): Promise<Ended> {
   const patch = run.kind === 'preprod' ? { moved, worktree: null } : { moved }
   if (run.kind === 'preprod' && run.worktree !== null) await removeWorktree($, ctx.root, run.worktree)
   return { ...(errors.length === 0 ? DONE : failed(errors.join(' ; '))), patch }
+}
+
+// What an abandoned prod run leaves for the user to tidy: its branch on origin, the MRs moved onto it; null if nothing.
+export async function leftovers($: EngineInterface, root: string, run: Run): Promise<string | null> {
+  if (run.kind === 'preprod') return null
+  const isMoved = (mr: Mr) => run.steps.some(one => one.id === `mr:${mr.iid}` && one.state !== 'todo')
+  const moved = run.mrs.filter(isMoved).map(mr => `!${mr.iid}`)
+  const parts = (await remoteHas($, root, run.branch)) ? [`branche ${run.branch} sur origin`] : []
+  const redirected = moved.length > 1 ? 'redirigées' : 'redirigée'
+  if (moved.length > 0) parts.push(`MR ${redirected} vers ${run.branch} : ${moved.join(', ')}`)
+  return parts.length === 0 ? null : `À nettoyer : ${parts.join(' ; ')}`
 }
 
 async function git($: EngineInterface, cwd: string, args: string[]): Promise<string | null> {

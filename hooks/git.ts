@@ -58,6 +58,19 @@ export async function fetchAll($: EngineInterface, root: string): Promise<Done> 
   return done(await git($, root, ['fetch', '--prune', '--no-tags', 'origin', `+refs/tags/*:${TAGS}/*`], LONG))
 }
 
+// The branches fetched again into refs/remotes/origin/ by explicit refspecs, just before a step merges or tags.
+export async function fetchBranches($: EngineInterface, root: string, branches: string[]): Promise<Done> {
+  const refspecs = [...new Set(branches)].map(branch => `+refs/heads/${branch}:refs/remotes/origin/${branch}`)
+  return done(await git($, root, ['fetch', '--no-tags', 'origin', ...refspecs], LONG))
+}
+
+// The branch exists on origin, asked to origin; its last fetched ref when origin does not answer.
+export async function remoteHas($: EngineInterface, root: string, branch: string): Promise<boolean> {
+  const listed = await git($, root, ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`])
+  if (listed.exitCode !== 0) return isUpToDate($, root, branch)
+  return listed.stdout.trim() !== ''
+}
+
 // origin's tags as last fetched, and those reachable from origin/<main>.
 export async function tags($: EngineInterface, root: string, mainBranch: string): Promise<{ main: string[]; all: string[] }> {
   const list = ['for-each-ref', '--format=%(refname:strip=3)']
@@ -113,6 +126,16 @@ export async function dropWorktree($: EngineInterface, root: string, tag: string
   await removeWorktree($, root, await worktreePath($, root, tag))
 }
 
+// HEAD detached on a commit (the run's own merge, to tag it).
+export async function detachOn($: EngineInterface, wt: string, commit: string): Promise<Done> {
+  return done(await git($, wt, ['checkout', '--detach', '--end-of-options', commit]))
+}
+
+// The commit is in origin/<branch> as last fetched.
+export async function isIn($: EngineInterface, root: string, commit: string, branch: string): Promise<boolean> {
+  return (await git($, root, ['merge-base', '--is-ancestor', commit, `refs/remotes/origin/${branch}`])).exitCode === 0
+}
+
 // HEAD detached on origin/<branch>: no local branch is ever created, moved or left.
 export async function detachAt($: EngineInterface, wt: string, branch: string): Promise<Done> {
   return done(await git($, wt, ['checkout', '--detach', '--end-of-options', `origin/${branch}`]))
@@ -124,12 +147,14 @@ export async function cleanWorktree($: EngineInterface, wt: string): Promise<Don
   return done(await git($, wt, ['reset', '--hard']))
 }
 
-// origin/<source> merged on HEAD, the message naming the target since HEAD is detached.
-export async function mergeInto($: EngineInterface, wt: string, source: string, target: string): Promise<Done> {
-  const remote = await git($, wt, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${source}`])
-  if (remote.exitCode !== 0) return { ok: false, error: `origin/${source} introuvable` }
+// origin/<source>, or the commit given, merged on HEAD, the message naming the target since HEAD is detached.
+export async function mergeInto($: EngineInterface, wt: string, source: string, target: string, commit?: string): Promise<Done> {
+  const from = commit ?? `origin/${source}`
+  const ref = commit === undefined ? `refs/remotes/origin/${source}` : `${commit}^{commit}`
+  const remote = await git($, wt, ['rev-parse', '--verify', '--quiet', ref])
+  if (remote.exitCode !== 0) return { ok: false, error: `${from} introuvable` }
   const message = `Merge branch '${source}' into '${target}'`
-  const merged = await git($, wt, ['merge', '--no-ff', '-m', message, '--end-of-options', `origin/${source}`], LONG)
+  const merged = await git($, wt, ['merge', '--no-ff', '-m', message, '--end-of-options', from], LONG)
   if (merged.exitCode === 0) return { ok: true }
   const conflict = await unmerged($, wt)
   return conflict.length > 0 ? { ok: false, conflict } : done(merged)

@@ -2,6 +2,7 @@
 
 import type { Config } from './config'
 import { plain, ticketKeys } from './config'
+import type { Kind } from './version'
 
 export type Mr = {
   iid: number
@@ -12,6 +13,8 @@ export type Mr = {
   webUrl: string
   author: string
   ticket: string | null
+  // Head commit seen in the form, merged as it is; absent from runs saved before it.
+  sha?: string
 }
 
 type RawMr = {
@@ -21,10 +24,12 @@ type RawMr = {
   source_branch?: unknown
   target_branch?: unknown
   web_url?: unknown
+  sha?: unknown
   author?: { username?: unknown } | null
 }
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
+const SHA = /^[0-9a-f]{7,64}$/
 
 // An MR of the GitLab API, null when its number, title or branches are missing.
 export function toMr(raw: unknown): Mr | null {
@@ -41,7 +46,8 @@ export function toMr(raw: unknown): Mr | null {
     webUrl: text(data.web_url),
     author: text(data.author?.username),
   }
-  return { ...mr, ticket: ticketOf(mr) }
+  const sha = text(data.sha)
+  return SHA.test(sha) ? { ...mr, ticket: ticketOf(mr), sha } : { ...mr, ticket: ticketOf(mr) }
 }
 
 // The branch, then the title, then a changelog [#KEY] of the description, then its first key.
@@ -56,13 +62,25 @@ export function ticketOf(mr: Pick<Mr, 'sourceBranch' | 'title' | 'description'>)
   )
 }
 
+// A hotfix carries only MRs towards main; a release, those towards main or develop.
+export function targetsOf(kind: Kind, config: Config): string[] {
+  return kind === 'hotfix' ? [config.mainBranch] : [config.mainBranch, config.developBranch]
+}
+
+// A gitflow branch (main, develop, a preprod, a hotfix or release branch) is never carried as an MR's source.
+function isFlowBranch(branch: string, config: Config): boolean {
+  const named = [config.mainBranch, config.developBranch, ...config.preprods.map(one => one.branch)]
+  return named.includes(branch) || branch.startsWith(config.hotfixPrefix) || branch.startsWith(config.releasePrefix)
+}
+
 export function isCandidate(
-  raw: { state: string; draft: boolean; detailed_merge_status: string; target_branch: string },
+  raw: { state: string; draft: boolean; detailed_merge_status: string; target_branch: string; source_branch: string },
   approved: boolean,
   config: Config,
+  kind: Kind,
 ): boolean {
-  const target = raw.target_branch === config.mainBranch || raw.target_branch === config.developBranch
-  return raw.state === 'opened' && !raw.draft && raw.detailed_merge_status === 'mergeable' && approved && target
+  const isOpen = raw.state === 'opened' && !raw.draft && raw.detailed_merge_status === 'mergeable' && approved
+  return isOpen && targetsOf(kind, config).includes(raw.target_branch) && !isFlowBranch(raw.source_branch, config)
 }
 
 export function matchesFilter(mr: Mr, text: string): boolean {

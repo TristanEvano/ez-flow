@@ -63,7 +63,6 @@ const GITLAB: Record<string, unknown> = {
   'api projects/42/protected_branches/main': { push_access_levels: [{ access_level: 40 }] },
   'api projects/42/protected_branches/develop': { push_access_levels: [{ access_level: 30 }] },
 }
-const DEVELOP_MRS = 'api projects/42/merge_requests?state=opened&target_branch=develop&per_page=100&page=1'
 const BRANCH_FETCH = 'git fetch --prune --no-tags origin'
 const TAG_FETCH = 'git fetch --prune --no-tags origin +refs/tags/*:refs/ez-flow/tags/*'
 const FETCH_ERROR = [
@@ -94,11 +93,17 @@ type World = {
   // The app restores the ez-flow pane at start.
   isRestored: boolean
   clock: MockClock
+  // Run branches absent from origin, as the check reads them; branches ls-remote lists.
+  taken: string[]
+  onOrigin: string[]
+  toasts: string[]
 }
 
 function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
   if (args === 'rev-parse --show-toplevel') return ran(`${ROOT}\n`)
   if (args.startsWith('rev-parse --verify --quiet refs/tags/')) return ran('', 1)
+  if (w.taken.some(branch => args === `rev-parse --verify --quiet refs/remotes/origin/${branch}`)) return ran('', 1)
+  if (args.startsWith('ls-remote --heads origin ')) return ran(w.onOrigin.map(branch => `abc123\trefs/heads/${branch}`).join('\n'))
   if (args === 'fetch --prune --no-tags origin') return w.fetchFails-- > 0 ? ran('', 128, FETCH_ERROR) : ran('')
   if (args === 'for-each-ref --format=%(refname:strip=3) --merged origin/main refs/ez-flow/tags') return ran(w.tags.main)
   if (args === 'for-each-ref --format=%(refname:strip=3) refs/ez-flow/tags') return ran(w.tags.all)
@@ -126,6 +131,9 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     tags: { main: '3.12.0\n', all: '3.12.0\n4.0.0-rc6\n4.0.10-rc6\n' },
     isRestored: false,
     clock: undefined as unknown as MockClock,
+    taken: ['hotfix/3.12.1', 'release/3.13.0'],
+    onOrigin: [],
+    toasts: [],
     ...w,
   }
   if (state.isRestored) on('ui.panes', () => ({ value: [{ id: 'ez-flow', title: 'ez-flow', isShown: true, isFocused: false, isPlaced: true }] }))
@@ -146,6 +154,10 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.list', () => ({ value: state.tools }))
+  on('ui.toast', (_, e) => {
+    state.toasts.push(e.text)
+    return { value: undefined }
+  })
   on('ui.copy', (_, e) => {
     state.copied.push(e.text)
     return { value: { isCopied: true } }
@@ -280,9 +292,12 @@ test('without the preprods option, Release → preprod is not offered, with its 
 test('the MR list filters on a ticket, Lancer then the step button passes check to ✓', async ($, on) => {
   const w = world(on)
   const ui = await open($)
+  await ui.select({ key: 'path', value: 'release' })
+  expect(await labelOf(ui, 'mr-13')).toBe('☐ !13 Export · bob · PROJ-13')
   await ui.select({ key: 'path', value: 'hotfix' })
   expect(await labelOf(ui, 'mr-12')).toBe('☐ !12 Connexion · alice · PROJ-12')
-  expect(await labelOf(ui, 'mr-13')).toBe('☐ !13 Export · bob · PROJ-13')
+  expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
+  expect(w.lines.filter(line => line.includes('target_branch=develop'))).toHaveLength(1)
   await ui.input({ key: 'filter', text: 'PROJ-12', kind: 'change' })
   expect(await ui.find({ type: 'Button', key: 'mr-12' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
@@ -314,20 +329,18 @@ test('the MR list filters on a ticket, Lancer then the step button passes check 
 test('changing the path proposes its tag again and keeps the checked MRs still listed', async ($, on) => {
   const w = world(on)
   const ui = await open($)
-  await ui.select({ key: 'path', value: 'hotfix' })
+  await ui.select({ key: 'path', value: 'release' })
   await ui.press({ key: 'mr-12' })
   await ui.press({ key: 'mr-13' })
-  await ui.input({ key: 'tag', text: '3.12.5', kind: 'change' })
-  w.gitlab[DEVELOP_MRS] = []
-  await ui.select({ key: 'path', value: 'release' })
-  expect(await tagOf(ui)).toBe('3.13.0')
-  expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
-  expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
-  expect(await infoOf(ui, 'sum-branch')).toBe('🌿 Branche : release/3.13.0')
-  expect(await infoOf(ui, 'sum-mrs')).toBe('🔀 MR (1) : !12 Connexion')
-  w.gitlab[DEVELOP_MRS] = GITLAB[DEVELOP_MRS]
+  await ui.input({ key: 'tag', text: '3.13.5', kind: 'change' })
   await ui.select({ key: 'path', value: 'hotfix' })
   expect(await tagOf(ui)).toBe('3.12.1')
+  expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
+  expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
+  expect(await infoOf(ui, 'sum-branch')).toBe('🌿 Branche : hotfix/3.12.1')
+  expect(await infoOf(ui, 'sum-mrs')).toBe('🔀 MR (1) : !12 Connexion')
+  await ui.select({ key: 'path', value: 'release' })
+  expect(await tagOf(ui)).toBe('3.13.0')
   expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
   expect(await labelOf(ui, 'mr-13')).toBe('☐ !13 Export · bob · PROJ-13')
   expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(1)
@@ -394,6 +407,38 @@ test('Abandonner asks a second press, then forgets the saved run', async ($, on)
   expect(w.lines).toContain(`git worktree remove --force ${ROOT}/.git/ez-flow/3.12.1`)
   expect((await ui.find({ type: 'Select', key: 'path' }))?.props.label).toBe('Parcours')
   expect(w.lines).toContain(BRANCH_FETCH)
+  await ui.unmount()
+})
+
+test('the check refuses a run branch already on origin, left by a run abandoned on the same tag', async ($, on) => {
+  world(on, { [storeKey(ROOT)]: planned }, { taken: [] })
+  const ui = await open($)
+  await ui.press({ key: 'execute' })
+  expect((await ui.find({ type: 'Text', text: /^hotfix\/3\.12\.1 existe/ }))?.text).toBe(
+    'hotfix/3.12.1 existe déjà sur origin : supprimez-la ou choisissez un autre tag',
+  )
+  await ui.unmount()
+})
+
+test('Abandonner confirmed lists in a toast the run branch on origin and the MRs moved onto it', async ($, on) => {
+  const moved = setStep(doneUntil(planned, 'mr:12'), 'mr:12', 'failed', 'push refusé')
+  const w = world(on, { [storeKey(ROOT)]: moved }, { onOrigin: ['hotfix/3.12.1'] })
+  const ui = await open($)
+  await ui.press({ key: 'abandon' })
+  expect(w.toasts).toEqual([])
+  await ui.press({ key: 'abandon' })
+  expect(w.store.get(storeKey(ROOT))).toBeUndefined()
+  expect(w.toasts).toEqual(['À nettoyer : branche hotfix/3.12.1 sur origin ; MR redirigée vers hotfix/3.12.1 : !12'])
+  await ui.unmount()
+})
+
+test('Abandonner confirmed before anything was pushed leaves no toast', async ($, on) => {
+  const w = world(on, { [storeKey(ROOT)]: planned })
+  const ui = await open($)
+  await ui.press({ key: 'abandon' })
+  await ui.press({ key: 'abandon' })
+  expect(w.lines).toContain('git ls-remote --heads origin refs/heads/hotfix/3.12.1')
+  expect(w.toasts).toEqual([])
   await ui.unmount()
 })
 

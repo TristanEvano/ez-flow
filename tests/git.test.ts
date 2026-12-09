@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
 
-import { cleanWorktree, detachAt, dropWorktree, errorLine, fetchAll, isMergeResolved, mergeInto, prepareWorktree, pushHead, pushTag, tagHead, tags } from '../hooks/git'
+import { cleanWorktree, detachAt, dropWorktree, errorLine, fetchAll, fetchBranches, isMergeResolved, mergeInto, prepareWorktree, pushHead, pushTag, remoteHas, tagHead, tags } from '../hooks/git'
 
 const ROOT = '/work/app'
 const WT = `${ROOT}/.git/ez-flow/3.12.1`
@@ -90,6 +90,29 @@ test('mergeInto refuses a source missing on origin, never a local branch', async
   const { engine, calls } = world([['git rev-parse --verify --quiet refs/remotes/origin/hotfix/3.12.1', ran('', 1)]])
   expect(await mergeInto(engine, WT, 'hotfix/3.12.1', 'main')).toEqual({ ok: false, error: 'origin/hotfix/3.12.1 introuvable' })
   expect(calls.some(call => call.line.startsWith('git merge'))).toBe(false)
+})
+
+test('mergeInto merges the commit given, missing locally refused', async () => {
+  const { engine, calls } = world([['git rev-parse --verify --quiet dead000^{commit}', ran('', 1)]])
+  expect(await mergeInto(engine, WT, 'feature/x', 'hotfix/3.12.1', 'a1b2c3d')).toEqual({ ok: true })
+  expect(calls.at(-1)?.line).toBe("git merge --no-ff -m Merge branch 'feature/x' into 'hotfix/3.12.1' --end-of-options a1b2c3d")
+  expect(await mergeInto(engine, WT, 'feature/x', 'hotfix/3.12.1', 'dead000')).toEqual({ ok: false, error: 'dead000 introuvable' })
+})
+
+test('fetchBranches fetches each branch once into refs/remotes/origin, without tags', async () => {
+  const { engine, calls } = world([])
+  expect(await fetchBranches(engine, ROOT, ['main', 'hotfix/3.12.1', 'main'])).toEqual({ ok: true })
+  expect(calls.map(call => call.line)).toEqual([
+    'git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main +refs/heads/hotfix/3.12.1:refs/remotes/origin/hotfix/3.12.1',
+  ])
+})
+
+test('remoteHas asks origin, its last fetched ref when origin does not answer', async () => {
+  const listed = world([['git ls-remote --heads origin refs/heads/hotfix/3.12.1', ran('abc\trefs/heads/hotfix/3.12.1\n')]])
+  expect(await remoteHas(listed.engine, ROOT, 'hotfix/3.12.1')).toBe(true)
+  expect(await remoteHas(world([]).engine, ROOT, 'hotfix/3.12.1')).toBe(false)
+  const offline = world([['git ls-remote', ran('', 128, 'fatal: unable to access')]])
+  expect(await remoteHas(offline.engine, ROOT, 'hotfix/3.12.1')).toBe(true)
 })
 
 test('mergeInto failing without conflict gives the error', async () => {

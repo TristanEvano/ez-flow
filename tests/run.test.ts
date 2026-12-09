@@ -63,6 +63,15 @@ function world(conflictOn: string[] = []) {
     read: {} as Record<string, unknown>,
     mrs: [] as GitlabMr[],
     tickets: { 'PROJ-12': 'En cours' } as Record<string, string>,
+    // Worktrees git lists, true once their folder is gone (prunable).
+    worktrees: new Map<string, boolean>(),
+    // Per branch, how many fetches a third party pushes right after; their push makes ours non-fast-forward until fetched again.
+    races: {} as Record<string, number>,
+    stale: new Set<string>(),
+    fetchError: null as string | null,
+    // Commits merge-base finds outside origin's branch.
+    outside: new Set<string>(),
+    approved: {} as Record<string, boolean>,
     store: new Map<string, unknown>(),
     prompts: [] as string[],
     asked: [] as ModelCompleteRequest[],
@@ -79,11 +88,27 @@ function world(conflictOn: string[] = []) {
     if (line.startsWith('rev-parse --verify --quiet ') && line.endsWith('^{commit}')) return commit(line.slice(27, -9))
     if (line === 'diff --name-only --diff-filter=U') return ran(s.unmerged.join('\n'))
     if (line.startsWith('for-each-ref')) return ran(s.tags.join('\n'))
+    if (line === 'worktree list --porcelain') return ran(listed())
+    if (line.startsWith('merge-base --is-ancestor ')) return ran('', s.outside.has(args[2] ?? '') ? 1 : 0)
+    if (line.startsWith('worktree add ')) s.worktrees.set(args.at(-2) ?? '', false)
+    if (line.startsWith('worktree remove --force ')) s.worktrees.delete(args.at(-1) ?? '')
+    if (line.startsWith('fetch --no-tags origin ')) return fetched(args.slice(3))
+    if (line.startsWith('push origin HEAD:refs/heads/') && s.stale.has(line.slice(28))) return rejected(line.slice(28))
     if (line.startsWith('checkout --detach --end-of-options origin/')) s.head = line.slice(42)
     if (line.startsWith('push origin HEAD:refs/heads/')) pushed(line.slice(28))
     if (line.startsWith('merge ') && conflictOn.some(source => line.endsWith(source))) return conflict()
     return ran('')
   }
+  const listed = () => [...s.worktrees].map(([path, isGone]) => `worktree ${path}\nHEAD abc123\ndetached${isGone ? '\nprunable gitdir file points to non-existent location' : ''}\n`).join('\n')
+  const fetched = (refspecs: string[]): ProcessRunResult => {
+    if (s.fetchError !== null) return { ...ran('', 128), stderr: s.fetchError }
+    for (const branch of refspecs.map(one => one.slice('+refs/heads/'.length, one.indexOf(':')))) {
+      s.stale.delete(branch)
+      if ((s.races[branch] ?? 0) > 0) (s.races[branch] = (s.races[branch] ?? 0) - 1), s.stale.add(branch)
+    }
+    return ran('')
+  }
+  const rejected = (branch: string): ProcessRunResult => ({ ...ran('', 1), stderr: ` ! [rejected]        HEAD -> ${branch} (non-fast-forward)` })
   // GitLab marks an MR moved onto a branch merged once that branch is pushed.
   const pushed = (branch: string) => {
     s.remote.add(branch)
@@ -108,7 +133,9 @@ function world(conflictOn: string[] = []) {
     if (body !== null) s.stdins.push({ line, body })
     if (line === 'repo view -F json') return ran('{"id":7}')
     const iid = /^api projects\/7\/merge_requests\/(\d+)$/.exec(line)?.[1]
-    if (iid !== undefined) return ran(JSON.stringify(s.read[iid] ?? {}))
+    if (iid !== undefined) return ran(JSON.stringify(s.read[iid] ?? { state: 'opened', target_branch: 'main' }))
+    const approving = /^api projects\/7\/merge_requests\/(\d+)\/approvals$/.exec(line)?.[1]
+    if (approving !== undefined) return ran(JSON.stringify({ approved: s.approved[approving] ?? true }))
     if (line === 'api projects/7') return ran('{"permissions":{"project_access":{"access_level":40}}}')
     if (line.startsWith('api projects/7/protected_branches/')) return ran('{"push_access_levels":[{"access_level":40}]}')
     if (line.startsWith('api projects/7/merge_requests?state=opened&source_branch=')) return ran(JSON.stringify(found(line)))
@@ -214,7 +241,8 @@ test('a whole hotfix with one MR', async () => {
     'git checkout --detach --end-of-options origin/main',
     "git merge --no-ff -m Merge branch 'hotfix/3.12.1' into 'main' --end-of-options origin/hotfix/3.12.1",
     'git push origin HEAD:refs/heads/main',
-    'git checkout --detach --end-of-options origin/main',
+    'git merge-base --is-ancestor abc123 refs/remotes/origin/main',
+    'git checkout --detach --end-of-options abc123',
     'git tag -a -m 3.12.1 --end-of-options 3.12.1',
     'git push origin refs/tags/3.12.1',
     'git checkout --detach --end-of-options origin/develop',
@@ -271,7 +299,7 @@ test('a release to preprod', async () => {
     'git checkout --detach --end-of-options origin/feature/deploy-preprod',
     "git merge --no-ff -m Merge branch 'feature/PROJ-12-login' into 'feature/deploy-preprod'",
     'git push origin HEAD:refs/heads/feature/deploy-preprod',
-    'git checkout --detach --end-of-options origin/feature/deploy-preprod',
+    'git checkout --detach --end-of-options abc123',
     'git tag -a -m 3.13.0-rc0 --end-of-options 3.13.0-rc0',
     'git push origin refs/tags/3.13.0-rc0',
     `git worktree remove --force ${ROOT}/.git/ez-flow/3.13.0-rc0`,
@@ -334,6 +362,7 @@ test('a saved run resumes on its first step not done', async () => {
   const saved = { ...setStep(setStep(hotfix(), 'check', 'done'), 'branch', 'done'), worktree: WT }
   s.remote.add('hotfix/3.12.1')
   s.head = 'hotfix/3.12.1'
+  s.worktrees.set(WT, false)
   await saveRun(engine, ROOT, saved)
   const loaded = await loadRun(engine, ROOT)
   expect(loaded).toEqual(saved)
@@ -341,7 +370,7 @@ test('a saved run resumes on its first step not done', async () => {
   expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
   expect(s.lines.some(line => line.startsWith('git worktree add'))).toBe(false)
   expect(s.lines).not.toContain('git checkout --detach --end-of-options origin/main')
-  expect(s.lines.some(line => line.startsWith('git fetch'))).toBe(false)
+  expect(s.lines.some(line => line.startsWith('git fetch --prune'))).toBe(false)
 })
 
 test('loadRun gives null for a stored value that is not a run', async () => {
@@ -533,4 +562,130 @@ test('a delete-branch step run again without a worktree adds none', async () => 
   expect(run.steps.find(step => step.id === 'delete-branch')?.state).toBe('done')
   expect(s.lines).toContain('glab api -X DELETE projects/7/repository/branches/hotfix%2F3.12.1')
   expect(s.lines.some(line => line.startsWith('git worktree'))).toBe(false)
+})
+
+const MAIN_FETCH = 'git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main +refs/heads/hotfix/3.12.1:refs/remotes/origin/hotfix/3.12.1'
+
+test('a push refused because origin moved after the fetch succeeds on Reprendre, which fetches again', async () => {
+  const { engine, s } = world()
+  s.races.main = 1
+  s.remote.add('hotfix/3.12.1')
+  let run = await runStep(engine, ROOT, doneUntil(hotfix(), 'merge-main'), cfg)
+  expect(nextStep(run)).toMatchObject({ id: 'merge-main', state: 'failed', detail: '! [rejected]        HEAD -> main (non-fast-forward)' })
+  run = await runStep(engine, ROOT, run, cfg)
+  expect(run.steps.find(step => step.id === 'merge-main')?.state).toBe('done')
+  expect(s.lines.filter(line => line === MAIN_FETCH)).toHaveLength(2)
+  expect(inOrder(s.lines, [MAIN_FETCH, 'git checkout --detach --end-of-options origin/main', MAIN_FETCH, 'git checkout --detach --end-of-options origin/main', 'git push origin HEAD:refs/heads/main'])).toEqual([])
+})
+
+test('an MR step and the tag step fetch their branches first', async () => {
+  const { engine, s } = world()
+  s.races['hotfix/3.12.1'] = 1
+  let run = await runStep(engine, ROOT, doneUntil(hotfix(), 'mr:12'), cfg)
+  expect(nextStep(run)?.state).toBe('failed')
+  run = await runStep(engine, ROOT, run, cfg)
+  expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
+  const mrFetch = 'git fetch --no-tags origin +refs/heads/hotfix/3.12.1:refs/remotes/origin/hotfix/3.12.1 +refs/heads/feature/PROJ-12-login:refs/remotes/origin/feature/PROJ-12-login'
+  expect(s.lines.filter(line => line === mrFetch)).toHaveLength(2)
+  await runStep(engine, ROOT, doneUntil(hotfix(), 'tag'), cfg)
+  expect(inOrder(s.lines, ['git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main', 'git tag -a'])).toEqual([])
+})
+
+test('a failed fetch fails the step with its cause, nothing merged', async () => {
+  const { engine, s } = world()
+  s.fetchError = 'fatal: unable to access origin'
+  s.remote.add('hotfix/3.12.1')
+  const run = await runStep(engine, ROOT, doneUntil(hotfix(), 'merge-develop'), cfg)
+  expect(nextStep(run)).toMatchObject({ id: 'merge-develop', state: 'failed', detail: 'fatal: unable to access origin' })
+  expect(changes(s)).toEqual([])
+})
+
+const SEEN = { ...MR12, sha: 'a1b2c3d' }
+const withSeen = () => doneUntil(planRun('hotfix', '3.12.1', [SEEN], cfg, null, 0), 'mr:12')
+
+test('an MR unchanged since the form has the head seen there merged', async () => {
+  const { engine, s } = world()
+  s.read['12'] = { state: 'opened', target_branch: 'main', sha: 'a1b2c3d' }
+  s.commits['a1b2c3d'] = 'a1b2c3d'
+  const run = await runStep(engine, ROOT, withSeen(), cfg)
+  expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
+  expect(s.lines).toContain("git merge --no-ff -m Merge branch 'feature/PROJ-12-login' into 'hotfix/3.12.1' --end-of-options a1b2c3d")
+})
+
+test('an MR pushed to since the form stops its step, its new head merged on the next press', async () => {
+  const { engine, s } = world()
+  s.read['12'] = { state: 'opened', target_branch: 'main', sha: 'f00d000' }
+  s.commits['f00d000'] = 'f00d000'
+  let run = await runStep(engine, ROOT, withSeen(), cfg)
+  expect(nextStep(run)).toMatchObject({ id: 'mr:12', state: 'failed', detail: "!12 a changé depuis le lancement : vérifiez-la puis relancez l'étape" })
+  expect(changes(s)).toEqual([])
+  expect(s.lines.some(line => line.includes('-X PUT'))).toBe(false)
+  expect(run.mrs[0]?.sha).toBe('f00d000')
+  run = await runStep(engine, ROOT, run, cfg)
+  expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
+  expect(s.lines.some(line => line.startsWith('git merge') && line.endsWith('--end-of-options f00d000'))).toBe(true)
+})
+
+test('an MR closed, back to draft or no longer approved stops its step', async () => {
+  const changed = [{ state: 'closed' }, { state: 'opened', draft: true }, { state: 'opened', approved: false }]
+  for (const { approved, ...read } of changed) {
+    const { engine, s } = world()
+    s.read['12'] = { target_branch: 'main', sha: 'a1b2c3d', ...read }
+    if (approved === false) s.approved['12'] = false
+    const run = await runStep(engine, ROOT, withSeen(), cfg)
+    expect(nextStep(run)).toMatchObject({ state: 'failed', detail: "!12 a changé depuis le lancement : vérifiez-la puis relancez l'étape" })
+    expect(run.mrs[0]?.sha).toBe('a1b2c3d')
+    expect(changes(s)).toEqual([])
+  }
+})
+
+test('a worktree whose folder is gone is made again, the step done', async () => {
+  const { engine, s } = world()
+  s.worktrees.set(WT, true)
+  const run = await runStep(engine, ROOT, doneUntil(hotfix(), 'mr:12'), cfg)
+  expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
+  expect(inOrder(s.lines, [`git worktree remove --force ${WT}`, `git worktree add --detach ${WT} origin/main`, 'git merge --no-ff'])).toEqual([])
+  expect(run.worktree).toBe(WT)
+})
+
+test('the check refuses a run branch already on origin, not a preprod branch', async () => {
+  const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
+  const run = await runStep(engine, ROOT, hotfix(), cfg)
+  expect(nextStep(run)).toMatchObject({ id: 'check', state: 'failed', detail: 'hotfix/3.12.1 existe déjà sur origin : supprimez-la ou choisissez un autre tag' })
+  s.remote.add('feature/deploy-preprod')
+  const preprod = planRun('preprod', '3.13.0-rc0', [], cfg, cfg.preprods[0] ?? null, 0)
+  expect((await runStep(engine, ROOT, preprod, cfg)).steps[0]?.state).toBe('done')
+})
+
+test('a third party pushing to main between its merge and the tag: the tag goes on our merge', async () => {
+  const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
+  let run = await runStep(engine, ROOT, doneUntil(hotfix(), 'merge-main'), cfg)
+  expect(run.tagAt).toBe('abc123')
+  s.races.main = 1
+  run = await runStep(engine, ROOT, run, cfg)
+  expect(run.steps.find(step => step.id === 'tag')?.state).toBe('done')
+  const tagging = s.lines.slice(s.lines.indexOf('git push origin HEAD:refs/heads/main'))
+  expect(tagging.filter(line => line.startsWith('git checkout'))).toEqual(['git checkout --detach --end-of-options abc123'])
+  expect(inOrder(tagging, ['git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main', 'git merge-base --is-ancestor abc123 refs/remotes/origin/main', 'git tag -a'])).toEqual([])
+})
+
+test('our merge no longer in origin/main stops the tag step, nothing tagged', async () => {
+  const { engine, s } = world()
+  s.outside.add('abc123')
+  const run = await runStep(engine, ROOT, { ...doneUntil(hotfix(), 'tag'), tagAt: 'abc123' }, cfg)
+  expect(nextStep(run)).toMatchObject({ id: 'tag', state: 'failed', detail: 'abc123 introuvable dans origin/main' })
+  expect(s.lines.some(line => line.startsWith('git tag') || line.startsWith('git checkout'))).toBe(false)
+})
+
+test('approval is checked before the MR is moved onto the run branch only', async () => {
+  const { engine, s } = world()
+  s.approved['12'] = false
+  s.read['12'] = { state: 'opened', target_branch: 'hotfix/3.12.1', sha: 'a1b2c3d' }
+  s.commits['a1b2c3d'] = 'a1b2c3d'
+  s.targets['12'] = 'hotfix/3.12.1'
+  const run = await runStep(engine, ROOT, withSeen(), cfg)
+  expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
+  expect(s.lines.some(line => line.endsWith('/approvals'))).toBe(false)
 })

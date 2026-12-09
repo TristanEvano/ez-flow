@@ -14,6 +14,8 @@ export type Mr = {
   webUrl: string
   author: string
   ticket: string | null
+  // Head commit seen in the form, merged as it is; absent from runs saved before it.
+  sha?: string
 }
 
 export type StepState = 'todo' | 'running' | 'done' | 'failed' | 'conflict'
@@ -46,6 +48,8 @@ export type Run = {
   // Why Claude did not write the business changelog (end screen); absent from runs saved before it.
   businessError?: string | null
   mrUrl: string | null
+  // Commit the tag goes on: the merge pushed to main, or the preprod branch's last push; absent from runs saved before it.
+  tagAt?: string
   worktree: string | null
   moved: Array<{ key: string; from: string; to: string | null }>
   startedAt: number

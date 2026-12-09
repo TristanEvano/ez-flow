@@ -3,6 +3,8 @@
 Mod Claude Code : un panneau qui mène un hotfix ou une release gitflow de bout en bout (tag, merges, MR, changelogs,
 tickets Jira), une étape par appui sur un bouton.
 
+![ez-flow : choix du hotfix, tag proposé, MR cochées, récapitulatif, étapes avec un conflit à confier à Claude, changelog technique, puis écran de fin avec le changelog métier, avec des données fictives](assets/ez-flow.gif)
+
 Trois parcours :
 
 | Parcours | Part de | Arrive sur |
@@ -98,6 +100,13 @@ continue que si le merge a bien été commité.
 La progression est enregistrée avant et après chaque étape : après un redémarrage, `/ez-flow` rouvre le parcours sur
 l'étape où il s'était arrêté. **Abandonner** (deux appuis) efface le parcours enregistré et retire le worktree, sans
 défaire ce qui a déjà été poussé.
+
+## Pour les autres mods
+
+ez-flow prête `$.ezflow` (types dans `types/index.d.ts`) : `isPaneShown()` dit si son panneau est affiché,
+`closePane()` le ferme. Pour l'ouvrir, lancer `/ez-flow` (`$.command.run({ command: 'ez-flow' })`), qui le remplit
+avec le parcours en cours. Le bouton `🚢` de [session-manager](https://github.com/TristanEvano/session-manager)
+s'en sert.
 
 ## Limites connues
 

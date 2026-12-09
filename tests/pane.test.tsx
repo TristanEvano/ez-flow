@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import type { Engine } from 'claude-code/testing'
+import type { Engine, Plugin } from 'claude-code/testing'
 import type { CommandRunInput, ModelCompleteResult, On, ProcessRunResult, ToolInfo } from 'claude-code'
 
 import { cleanReply } from '../hooks/changelog'
@@ -69,7 +69,7 @@ const ran = (stdout: string, exitCode = 0, stderr = ''): { value: ProcessRunResu
 })
 
 // The repository and GitLab the commands meet; `lines` records every command run.
-type World = { lines: string[]; copied: string[]; hasGlab: boolean; fetchFails: number; store: Map<string, unknown>; tools: ToolInfo[]; isModelDown: boolean }
+type World = { lines: string[]; copied: string[]; hasGlab: boolean; fetchFails: number; store: Map<string, unknown>; tools: ToolInfo[]; isModelDown: boolean; opened: string[] }
 
 function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
   if (args === 'rev-parse --show-toplevel') return ran(`${ROOT}\n`)
@@ -86,7 +86,7 @@ function glabAnswer(w: World, args: string): { value: ProcessRunResult } {
 }
 
 function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> = {}): World {
-  const state: World = { lines: [], copied: [], hasGlab: true, fetchFails: 0, store: new Map(Object.entries(stored)), tools: [], isModelDown: false, ...w }
+  const state: World = { lines: [], copied: [], hasGlab: true, fetchFails: 0, store: new Map(Object.entries(stored)), tools: [], isModelDown: false, opened: [], ...w }
   mock.clock(on, { now: Date.parse('2026-12-09T10:00:00Z') })
   on('store.get', (_, e) => ({ value: state.store.get(e.key) }))
   on('store.set', (_, e) => {
@@ -98,7 +98,10 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     return { value: undefined }
   })
   on('command.register', () => ({ value: { command: 'ez-flow' } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', (_, e) => {
+    state.opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.list', () => ({ value: state.tools }))
   on('ui.copy', (_, e) => {
@@ -342,4 +345,48 @@ test('the jira step tries the detection again: a connector connected since moves
   expect((await ui.find({ type: 'Text', text: /^PROJ-12/ }))?.text).toBe('PROJ-12 : En cours → Terminé')
   expect((w.store.get(storeKey(ROOT)) as Run).moved).toEqual([{ key: 'PROJ-12', from: 'En cours', to: 'Terminé' }])
   await ui.unmount()
+})
+
+// Another mod, as session-manager's button does: /ez-flow opens the pane, $.ezflow closes it once shown.
+const CALLER: Plugin = {
+  name: 'caller',
+  register: on => {
+    on('ui.render', { component: 'Pane', requestId: 'caller' }, async ($, e) => {
+      const { Button, Text } = $.ui.resolve(e)
+      return (
+      <Button
+        key="toggle"
+        label="ez-flow"
+        onPress={async () => {
+          if (await $.ezflow.isPaneShown()) await $.ezflow.closePane()
+          else await $.command.run({ command: 'ez-flow' })
+        }}
+      >
+        <Text>ez-flow</Text>
+      </Button>
+      )
+    })
+  },
+}
+
+test('another mod opens the pane through /ez-flow with the saved run, then closes it with $.ezflow', { plugins: [CALLER] }, async ($, on) => {
+  const failed = setStep(setStep(planned, 'check', 'done'), 'branch', 'failed', 'push refusé')
+  const w = world(on, { [storeKey(ROOT)]: failed })
+  const calls: string[] = []
+  const shown = () => w.opened.length > calls.length
+  on('ui.close', (_, e) => {
+    calls.push(`close ${e.id}`)
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({ value: shown() ? [{ id: 'ez-flow', title: 'ez-flow', isShown: true, isFocused: false, isPlaced: true }] : [] }))
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  const caller = await $.ui.mount({ ...PANE, plugin: 'caller', requestId: 'caller', surface: 'desktop' })
+  await caller.press({ key: 'toggle' })
+  expect(w.opened).toEqual(['ez-flow'])
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Button', key: 'execute' }))?.props.label).toBe('Reprendre')
+  await ui.unmount()
+  await caller.press({ key: 'toggle' })
+  expect(calls).toEqual(['close ez-flow'])
+  await caller.unmount()
 })

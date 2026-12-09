@@ -78,3 +78,16 @@ declare module 'claude-code' {
     }
   }
 }
+
+// What ez-flow lends other mods on $ (session-manager's button).
+// To open the pane, run /ez-flow: $.command.run({ command: 'ez-flow' }).
+export type EzFlow = {
+  isPaneShown: () => Promise<boolean>
+  closePane: () => Promise<void>
+}
+
+declare module 'claude-code' {
+  interface EngineInterface {
+    ezflow: EzFlow
+  }
+}

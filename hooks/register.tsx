@@ -102,8 +102,8 @@ async function glabProblem($: EngineInterface, repo: string): Promise<string | n
   return glabSetup(probe.err, config.gitlabHost) ?? `GitLab : ${firstLine(probe.err) || 'échec'}`
 }
 
-async function openPane($: EngineInterface): Promise<void> {
-  await $.ui.open({ id: PANE, title: TITLE })
+// Fills the pane once open: the saved run, else the first screen.
+async function loadPane($: EngineInterface): Promise<void> {
   const repo = await rootOf($)
   if (repo === null) return startOver($, NO_REPO)
   const saved = await loadRun($, repo)
@@ -467,8 +467,21 @@ export const register: Register = (on, options) => {
     return started
   })
 
+  // Lends other mods `$.ezflow`: a mod cannot close another one's pane. To open it, they run /ez-flow
+  // ($.command.run), whose hook fills the pane with the saved run: this layer's own calls would skip that hook.
+  on('engine.create', async (_$, e, next) => {
+    const beneath = await next(e)
+    // Whether the pane is the one the surface shows.
+    const isPaneShown = async (): Promise<boolean> => (await beneath.ui.panes()).some(pane => pane.id === PANE && pane.isShown)
+    const closePane = async (): Promise<void> => {
+      await beneath.ui.close({ id: PANE })
+    }
+    return { ...beneath, ezflow: { isPaneShown, closePane } }
+  })
+
   on('command.run', { command: 'ez-flow' }, async $ => {
-    await openPane($)
+    await $.ui.open({ id: PANE, title: TITLE })
+    await loadPane($)
     return {}
   })
 

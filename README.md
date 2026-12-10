@@ -1,9 +1,10 @@
 # ez-flow
 
 Mod Claude Code : un panneau qui mène un hotfix ou une release gitflow de bout en bout (tag, merges, MR, changelogs,
-tickets Jira), une étape par appui sur un bouton.
+tickets Jira) d'un seul trait après « Lancer », avec une barre de progression ; il attend le pipeline de la MR avant
+de livrer et ne s'arrête que sur un conflit ou une erreur.
 
-![ez-flow : choix du hotfix, tag proposé, MR cochées, récapitulatif, étapes avec un conflit à confier à Claude, changelog technique, puis écran de fin avec le changelog métier, avec des données fictives](assets/ez-flow.gif)
+![ez-flow (version précédente, une étape par bouton) : choix du hotfix, tag proposé, MR cochées, récapitulatif, étapes avec un conflit à confier à Claude, puis écran de fin, avec des données fictives](assets/ez-flow.gif)
 
 Trois parcours :
 
@@ -63,14 +64,40 @@ d'après ceux du dessus :
    preprod), à cocher (filtre par titre, branche ou ticket). Les MR venant d'un fork, ou dont la branche source est
    `main`, `develop`, une branche de preprod, de hotfix ou de release, ne sont pas proposées.
 4. **Résumé** (branche, tag, MR, état Jira, label), puis **Lancer** (grisé tant qu'un champ est en erreur ou en chargement).
-5. **Étapes**, regroupées (Préparation, MR, Livraison, Suivi) avec un compteur : le bouton de l'étape courante porte
-   son action (**Créer la branche**, **Merger !15**, **Poser le tag**…). Une étape en échec se relance avec
-   **Reprendre**.
+5. **Déroulé automatique** : après **Lancer**, les étapes s'enchaînent seules jusqu'à la fin ou au premier arrêt. Une
+   barre de progression dit l'action en cours (**Merge de !15**, **En attente du pipeline**, **Tag 3.12.3**…) et le
+   nombre d'étapes faites ; dessous, le lien de la MR du parcours dès qu'elle existe. Les étapes sont regroupées
+   (Préparation, MR, Livraison, Suivi) : un groupe fini tient sur une ligne `✓`, un groupe à venir sur une ligne `○`,
+   le groupe en cours montre ses étapes.
+6. **Arrêts** : un conflit, une étape en échec (détail affiché sous elle) ou un changelog que Claude n'a pas rédigé
+   arrêtent le déroulé ; la barre affiche `Arrêté : <étape>`. **Reprendre** relance le déroulé depuis l'étape arrêtée
+   (et la rédaction du changelog s'il manque). **Abandonner** (deux appuis) reste disponible à tout moment, sauf
+   pendant qu'une étape s'exécute.
 
 Étapes d'un hotfix ou d'une release vers la production : vérifier `main`, `develop`, le tag et les droits de push ;
 créer la branche ; merger chaque MR dans la branche (la MR est redirigée vers elle, puis sa branche source supprimée
-une fois la MR mergée) ; rédiger le changelog technique ; créer la MR de la branche ; merger dans `main` ; poser le
-tag ; merger dans `develop` ; supprimer la branche ; passer les tickets à l'état visé.
+une fois la MR mergée) ; rédiger le changelog technique ; créer la MR de la branche ; attendre son pipeline ; merger
+dans `main` ; poser le tag ; merger dans `develop` ; supprimer la branche ; passer les tickets à l'état visé.
+
+### Attente du pipeline (production)
+
+Après la création de la MR de la branche vers `main`, ez-flow lit le pipeline de tête de cette MR (`head_pipeline`),
+puis le relit toutes les 30 secondes, sans bloquer le panneau (**Abandonner** reste utilisable, **Vérifier** le
+relit tout de suite). Seul compte un pipeline lancé sur le commit de tête de la MR : un pipeline de branche créé
+avant la MR, ou un pipeline sur un commit plus ancien, est ignoré, comme s'il n'y avait pas de pipeline.
+
+| Statut du pipeline | Suite |
+|---|---|
+| `success`, `skipped`, `manual` | le déroulé continue (merge dans `main`) |
+| `failed`, `canceled` | arrêt, avec le statut et le lien du pipeline ; **Reprendre** le relit |
+| `created`, `waiting_for_resource`, `preparing`, `pending`, `running`, `scheduled` | attente ; le statut lu et le lien du pipeline s'affichent sous la barre |
+| aucun pipeline | attente, au plus 5 minutes après la création de la MR ; passé ce délai, le dépôt est considéré sans CI et le déroulé continue |
+
+Le commit validé par le pipeline est retenu : si `origin/<branche>` a reçu des commits depuis, le merge dans `main`
+est refusé (« <branche> a reçu des commits après le pipeline : Reprendre relira le pipeline ») et **Reprendre**
+revient à l'attente du pipeline, sans merger.
+
+Pas d'attente de pipeline en preprod : la MR de preprod est un brouillon vers `develop`, jamais mergée par ez-flow.
 
 En preprod : préparer la branche et sa MR vers `develop` ; merger chaque MR (label posé, ni redirection ni
 suppression) ; rédiger le changelog technique et l'ajouter à la description de la MR de preprod sous `## <tag>` ;
@@ -89,9 +116,13 @@ et l'ajout ou le retrait du worktree.
 
 ### Changelogs
 
-Deux changelogs, rédigés par Claude sur bouton, hors de la conversation : le **technique** (description de la MR, sur
-le modèle de MR du dépôt) et le **métier** (pour les utilisateurs, sans détails techniques). **Régénérer** relance la
-rédaction.
+Deux changelogs, rédigés par Claude hors de la conversation :
+
+- le **technique**, description de la MR, rédigé pendant le déroulé : le format du modèle de MR du dépôt, sans rien
+  de plus (une ligne par MR avec son ticket et son lien, puis les commandes à jouer de toutes les MR, sans doublon) ;
+  les descriptions des MR n'y sont pas recopiées ;
+- le **métier**, sur bouton à l'écran de fin : très court, en deux sections, « Évolutions et corrections
+  fonctionnelles » et « Corrections et mises à jour techniques », sans lien, branche ni commande.
 
 ### Conflits
 
@@ -103,7 +134,9 @@ la branche et refait le merge, conflit compris.
 ### Reprise
 
 La progression est enregistrée avant et après chaque étape : après un redémarrage, `/ez-flow` rouvre le parcours sur
-l'étape où il s'était arrêté. **Abandonner** (deux appuis) efface le parcours enregistré et retire le worktree, sans
+l'étape où il s'était arrêté, à l'arrêt, avec **Reprendre** : il ne repart pas seul. Seule exception, un parcours
+qui attendait son pipeline est rechargé dès le démarrage de la session, même panneau fermé ou caché : il relit son
+pipeline et reprend seul. **Abandonner** (deux appuis) efface le parcours enregistré et retire le worktree, sans
 défaire ce qui a déjà été poussé. Au second appui, un message liste ce qui reste à nettoyer : la branche du parcours
 sur `origin` et les MR redirigées vers elle.
 
@@ -128,6 +161,11 @@ s'en sert.
   message liste la branche et les MR redirigées à nettoyer.
 - L'étape de vérification contrôle que `origin/main` et `origin/develop` existent ; tout part de leur état distant
   après le `fetch`.
+- Seul le pipeline de tête de la MR compte : un pipeline relancé à la main après un échec est pris en compte à la
+  lecture suivante (ou sur **Reprendre**). Une erreur de lecture de la MR côté GitLab arrête l'étape.
+- Un dépôt dont la CI met plus de 5 minutes à créer le pipeline d'une MR est pris pour un dépôt sans CI : le déroulé
+  continue sans attendre.
+- Un parcours commencé avant la version 1.6 n'a pas d'étape d'attente du pipeline et se termine sans elle.
 
 ## Développement
 

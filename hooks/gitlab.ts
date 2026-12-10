@@ -174,6 +174,25 @@ export async function findMr(
   return { iid: first.iid, webUrl: text(first.web_url), description: text(first.description) }
 }
 
+export type Pipeline = { status: string; webUrl: string }
+
+// The MR's head commit and its head pipeline (GitLab's merge request pipeline), kept only when run on that commit:
+// a branch pipeline made before the MR, or one on an older head, does not count.
+export async function headPipeline(
+  $: EngineInterface,
+  root: string,
+  project: number,
+  iid: number,
+): Promise<{ sha: string; pipeline: Pipeline | null } | { error: string }> {
+  const run = await glab($, root, ['api', `projects/${project}/merge_requests/${iid}`])
+  const mr = run.ok ? object(run.out) : null
+  if (mr === null) return { error: errorLine(run.err) || 'réponse illisible' }
+  const sha = typeof mr.sha === 'string' ? mr.sha : ''
+  const head = mr.head_pipeline !== null && typeof mr.head_pipeline === 'object' ? (mr.head_pipeline as Json) : null
+  if (head === null || sha === '' || head.sha !== sha) return { sha, pipeline: null }
+  return { sha, pipeline: { status: String(head.status ?? ''), webUrl: typeof head.web_url === 'string' ? head.web_url : '' } }
+}
+
 // The signed-in user's id, null when glab cannot read it.
 async function myId($: EngineInterface, root: string): Promise<number | null> {
   const run = await glab($, root, ['api', 'user'])

@@ -27,6 +27,7 @@ export type StepId =
   | `mr:${number}`
   | 'changelog'
   | 'branch-mr'
+  | 'pipeline'
   | 'preprod-mr'
   | 'merge-main'
   | 'tag'
@@ -48,6 +49,12 @@ export type Run = {
   // Why Claude did not write the business changelog (end screen); absent from runs saved before it.
   businessError?: string | null
   mrUrl: string | null
+  // When the run's MR was created or found (prod), for the pipeline step's wait; absent from runs saved before it.
+  mrAt?: number
+  // The MR's last pipeline as last read (pipeline step); absent from runs saved before it.
+  pipeline?: { status: string; webUrl: string } | null
+  // The MR's head commit the pipeline passed on: merge-main stops if the branch moved since; absent from runs saved before it.
+  pipelineSha?: string
   // Commit the tag goes on: the merge pushed to main, or the preprod branch's last push; absent from runs saved before it.
   tagAt?: string
   worktree: string | null

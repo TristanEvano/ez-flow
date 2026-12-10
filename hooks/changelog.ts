@@ -77,20 +77,23 @@ function dataBlock(entries: string[]): string {
 
 function technicalEntry(entry: ChangelogInput['mrs'][number]): string {
   const { mr, ticketTitle, jiraUrl } = entry
-  const { body, commands } = splitCommands(mr.description)
+  const { commands } = splitCommands(mr.description)
   const ticket = mr.ticket === null ? 'aucun' : [mr.ticket, ticketTitle, jiraUrl].filter(Boolean).join(' — ')
   return [
     `### MR !${mr.iid} : ${mr.title}`,
+    `Branche : ${mr.sourceBranch}`,
     `Ticket : ${ticket}`,
     `MR : ${mr.webUrl}`,
-    `Description :\n${body}`,
     `Commandes à jouer :\n${commands === '' ? 'aucune' : commands}`,
   ].join('\n')
 }
 
+// The format asked for when the repository has no MR template.
+const DEFAULT_TEMPLATE = '- 🐛[#TICKET](lien Jira) - [MR #N](lien de la MR) - Titre\n\n## Commandes à jouer :\n- commande'
+
 export function technicalPrompt(input: ChangelogInput): string {
-  const rules = `Rédige la description de la merge request de la version ${input.tag}. Suis la structure du modèle ci-dessous. Pour chaque MR embarquée : son ticket Jira (lien), le lien de la MR, puis sa description sans sa section Commandes à jouer. Termine par une section « Commandes à jouer » qui rassemble toutes les commandes des MR, dans l'ordre des MR, sans doublon ; omets-la s'il n'y en a aucune. Réponds par le Markdown seul.`
-  const template = input.template.trim() === '' ? 'structure libre' : input.template.trim()
+  const rules = `Rédige la description de la merge request de la version ${input.tag} en reproduisant exactement le format du modèle ci-dessous, sans rien y ajouter. Une ligne par MR embarquée, dans l'ordre : l'emoji du modèle qui lui convient (correction ou évolution, d'après son titre et sa branche), le lien de son ticket Jira s'il y en a un, le lien de la MR, puis son titre. Ni description, ni paragraphe, ni section en plus. Puis la section « Commandes à jouer » du modèle avec toutes les commandes des MR, dans l'ordre des MR, sans doublon ; omets-la s'il n'y en a aucune. Réponds par le Markdown seul.`
+  const template = input.template.trim() === '' ? DEFAULT_TEMPLATE : input.template.trim()
   const entries = [`Version : ${input.tag} (${input.kind})`, ...input.mrs.map(technicalEntry)]
   return `${rules}\n\nModèle :\n${template}\n\n${dataBlock(entries)}`
 }
@@ -108,7 +111,7 @@ function businessEntry(entry: ChangelogInput['mrs'][number]): string {
 }
 
 export function businessPrompt(input: ChangelogInput): string {
-  const rules = `Rédige les notes de version ${input.tag} pour les utilisateurs de l'application. Une entrée par ticket, avec sa clé, en langage métier : ce qui change pour eux. Ni lien de merge request, ni nom de branche, ni commande, ni détail technique. Réponds par le Markdown seul.`
+  const rules = `Rédige les notes de version ${input.tag}, très courtes, en deux sections : « Évolutions et corrections fonctionnelles » (ce qui change pour les utilisateurs de l'application) et « Corrections et mises à jour techniques » (dépendances, CI, outillage, correctifs sans effet visible pour eux). Une ligne par ticket ou par MR sans ticket : sa clé s'il y en a une, puis une phrase courte en langage simple. Omets une section vide. Ni lien, ni nom de branche, ni commande, ni détail d'implémentation. Réponds par le Markdown seul.`
   const entries = [`Version : ${input.tag} (${input.kind})`, ...input.mrs.map(businessEntry)]
   return `${rules}\n\n${dataBlock(entries)}`
 }

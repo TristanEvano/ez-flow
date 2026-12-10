@@ -1,7 +1,7 @@
 {
   "name": "ez-flow",
-  "version": "1.5.1",
-  "description": "ez-flow: a pane that walks a gitflow hotfix or release through its steps (tag, merges, MRs, Jira tickets, changelogs), each step run on a button press.",
+  "version": "1.6.0",
+  "description": "ez-flow: a pane that walks a gitflow hotfix or release through its steps (tag, merges, MRs, Jira tickets, changelogs), run in one go after Lancer, waiting for the MR pipeline before delivering, with a progress bar.",
   "types": "./types/index.d.ts",
   "license": "MIT",
   "userConfig": {

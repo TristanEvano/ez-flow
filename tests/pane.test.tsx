@@ -11,6 +11,12 @@ import { planRun, setStep, storeKey } from '../hooks/steps'
 const ROOT = '/work/app'
 const PREPRODS = { preprods: 'feature/deploy-preprod=In testing - Preprod 1' }
 const BUSINESS = 'La connexion fonctionne de nouveau.'
+const PIPELINE_URL = 'https://gitlab.example.com/group/app/-/pipelines/500'
+// The run's MR as GitLab reads it: its head commit and its head pipeline (null: none yet).
+const MR90 = 'api projects/42/merge_requests/90'
+const HEAD = 'abc123'
+const mr90 = (status: string | null, sha = HEAD) => ({ sha: HEAD, head_pipeline: status === null ? null : { sha, status, web_url: PIPELINE_URL } })
+const JIRA = { atlassianServer: 'atlassian-example', jiraSite: 'example.atlassian.net' }
 
 const PANE = {
   plugin: 'ez-flow',
@@ -62,6 +68,7 @@ const GITLAB: Record<string, unknown> = {
   'api projects/42': { id: 42, permissions: { project_access: { access_level: 40 } } },
   'api projects/42/protected_branches/main': { push_access_levels: [{ access_level: 40 }] },
   'api projects/42/protected_branches/develop': { push_access_levels: [{ access_level: 30 }] },
+  [MR90]: mr90('success'),
 }
 const BRANCH_FETCH = 'git fetch --prune --no-tags origin'
 const TAG_FETCH = 'git fetch --prune --no-tags origin +refs/tags/*:refs/ez-flow/tags/*'
@@ -104,6 +111,12 @@ type World = {
   moved: Record<string, string>
   // Bodies of the MRs created.
   posted: Array<Record<string, unknown>>
+  // Branch heads on origin as last fetched (default HEAD).
+  heads: Record<string, string>
+  // While set, ls-remote waits for it.
+  lsGate: Promise<void> | null
+  // The next state writes refused.
+  refusedWrites: number
 }
 
 function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
@@ -114,6 +127,8 @@ function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
   if (args === 'fetch --prune --no-tags origin') return w.fetchFails-- > 0 ? ran('', 128, FETCH_ERROR) : ran('')
   if (args === 'for-each-ref --format=%(refname:strip=3) --merged origin/main refs/ez-flow/tags') return ran(w.tags.main)
   if (args === 'for-each-ref --format=%(refname:strip=3) refs/ez-flow/tags') return ran(w.tags.all)
+  const fetchedHead = /^rev-parse --verify --quiet refs\/remotes\/origin\/(.+)\^\{commit\}$/.exec(args)?.[1]
+  if (fetchedHead !== undefined) return ran(`${w.heads[fetchedHead] ?? HEAD}\n`)
   if (args === 'rev-parse --verify --quiet MERGE_HEAD') return ran('', w.isMerging ? 0 : 1)
   if (args === 'diff --name-only --diff-filter=U') return ran(w.isMerging ? 'a.php' : '')
   if (args.startsWith('merge ') && w.conflictOn.some(source => args.endsWith(`origin/${source}`))) return conflicted(w)
@@ -126,7 +141,10 @@ function conflicted(w: World): { value: ProcessRunResult } {
   return ran('', 1)
 }
 
+// A branch pushed is on origin from then on.
 function pushed(w: World, branch: string): void {
+  w.taken = w.taken.filter(one => one !== branch)
+  if (!w.onOrigin.includes(branch)) w.onOrigin.push(branch)
   const merged = Object.entries(w.moved).filter(([, target]) => target === branch)
   for (const [iid] of merged) w.gitlab[`api projects/42/merge_requests/${iid}`] = { state: 'merged', target_branch: branch }
 }
@@ -170,6 +188,9 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     isMerging: false,
     moved: {},
     posted: [],
+    heads: {},
+    lsGate: null,
+    refusedWrites: 0,
     ...w,
   }
   if (state.isRestored) on('ui.panes', () => ({ value: [{ id: 'ez-flow', title: 'ez-flow', isShown: true, isFocused: false, isPlaced: true }] }))
@@ -190,6 +211,7 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.list', () => ({ value: state.tools }))
+  on('state.set', (_, e, next) => (state.refusedWrites-- > 0 ? { deny: 'refusé' } : next(e)))
   on('ui.toast', (_, e) => {
     state.toasts.push(e.text)
     return { value: undefined }
@@ -208,6 +230,7 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     const args = rest.join(' ')
     state.lines.push(e.argv.join(' '))
     if (args === 'fetch --prune --no-tags origin' && state.gate !== null) await state.gate
+    if (args.startsWith('ls-remote ') && state.lsGate !== null) await state.lsGate
     return tool === 'glab' ? glabAnswer(state, args, e.init?.stdin) : gitAnswer(state, args)
   })
   return state
@@ -246,6 +269,26 @@ const infoOf = async (ui: Mounted, key: string) => {
   return found === undefined ? undefined : textOf(found).replace(/\s+/g, ' ').trim()
 }
 const labelOf = async (ui: Mounted, key: string) => (await ui.find({ type: 'Button', key }))?.props.label
+// The progress bar as a surface without it draws it: its label, then the steps done.
+const progressOf = async (ui: Mounted) => (await ui.find({ key: 'progress' }))?.text
+const isEnded = async (ui: Mounted) => (await ui.find({ type: 'Text', text: 'Terminé' })) !== undefined
+
+// Jira as the connector answers it: each ticket from En cours to Terminé; the states reached, by ticket.
+function jira(on: On): Record<string, string> {
+  const statuses: Record<string, string> = {}
+  on('mcp.call', (_, e) => {
+    const body = (value: unknown) => ({ value: { content: [{ type: 'text' as const, text: JSON.stringify(value) }], isError: false } })
+    const inputs = e.args.inputs as { issueIdOrKey?: string } | undefined
+    const key = String(e.args.issueIdOrKey ?? inputs?.issueIdOrKey ?? '')
+    const status = statuses[key] ?? 'En cours'
+    if (e.tool === 'getAccessibleAtlassianResources') return body([{ url: 'https://example.atlassian.net' }])
+    if (e.tool === 'getJiraIssue') return body({ fields: { summary: key, status: { name: status, statusCategory: { key: status === 'Terminé' ? 'done' : 'indeterminate' } } } })
+    if (e.tool === 'executeRead') return body({ data: { transitions: [{ id: '31', name: 'Terminé', to: { name: 'Terminé', statusCategory: { key: 'done' } } }] } })
+    statuses[key] = 'Terminé'
+    return body({ success: true })
+  })
+  return statuses
+}
 
 test('Hotfix → production proposes the next tag, an existing tag greys Lancer', async ($, on) => {
   world(on)
@@ -260,7 +303,7 @@ test('Hotfix → production proposes the next tag, an existing tag greys Lancer'
     expect((await ui.find({ type: 'Text', text: /Ce tag existe déjà/ }))?.text).toBe('Ce tag existe déjà')
     expect(await isLaunchOff(ui)).toBe(true)
     await ui.press({ key: 'launch' })
-    expect(await ui.find({ type: 'Button', key: 'execute' })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: 'resume' })).toBeUndefined()
     expect(await tagOf(ui)).toBe('3.12.0')
     await ui.unmount()
   }
@@ -311,7 +354,7 @@ test('in preprod, the rc is added at Lancer, not at each keystroke', { options: 
   await ui.press({ key: 'launch' })
   expect((w.store.get(storeKey(ROOT)) as Run).tag).toBe('4.0.10-rc7')
   expect((await ui.find({ type: 'Text', text: /^👷 Release / }))?.text).toBe('👷 Release 4.0.10-rc7')
-  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.text).toBe('0/5 étapes · 0 MR')
+  expect(await progressOf(ui)).toMatch(/ \d\/5$/)
   await ui.unmount()
 })
 
@@ -326,7 +369,7 @@ test('without the preprods option, Release → preprod is not offered, with its 
   await ui.unmount()
 })
 
-test('the MR list filters on a ticket, Lancer then the step button passes check to ✓', async ($, on) => {
+test('the MR list filters on a ticket, Lancer then runs the whole path', async ($, on) => {
   const w = world(on)
   const ui = await open($)
   await ui.select({ key: 'path', value: 'release' })
@@ -347,23 +390,12 @@ test('the MR list filters on a ticket, Lancer then the step button passes check 
   expect((await ui.find({ type: 'Text', text: /^!12$/ }))?.props.weight).toBe('bold')
   expect((await ui.find({ type: 'Text', text: '· alice · PROJ-12' }))?.props.dimColor).toBe(true)
   await ui.press({ key: 'launch' })
-  expect((await ui.find({ type: 'Text', text: /^🔥 Hotfix / }))?.props.weight).toBe('bold')
-  expect((await ui.find({ type: 'Text', text: /^🔥 Hotfix / }))?.text).toBe('🔥 Hotfix 3.12.1')
-  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.props.dimColor).toBe(true)
-  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.text).toBe('0/9 étapes · 1 MR')
-  expect(await ui.find({ type: 'Text', text: /^Étape/ })).toBeUndefined()
-  expect(await infoOf(ui, 'step-check')).toBe('○ Vérifications')
-  expect(await labelOf(ui, 'execute')).toBe('Vérifier')
-  await ui.press({ key: 'execute' })
-  expect(await infoOf(ui, 'step-check')).toBe('✓ Vérifications')
-  expect(await infoOf(ui, 'step-branch')).toBe('○ Branche hotfix/3.12.1')
-  expect(await labelOf(ui, 'execute')).toBe('Créer la branche')
+  expect(await isEnded(ui)).toBe(true)
   expect(w.lines).toContain(BRANCH_FETCH)
   expect(w.lines).toContain(TAG_FETCH)
   const saved = w.store.get(storeKey(ROOT)) as Run
-  expect(saved.steps[0]?.state).toBe('done')
+  expect(saved.steps.every(step => step.state === 'done')).toBe(true)
   expect(saved.startedAt).toBe(Date.parse('2026-12-09T10:00:00Z'))
-  expect((await ui.find({ type: 'Button', key: 'execute' }))?.props.dimColor).toBe(false)
   await ui.unmount()
 })
 
@@ -396,85 +428,330 @@ const doneUntil = (run: Run, id: string): Run => {
   return { ...run, steps: run.steps.map((step, index) => ({ ...step, state: index < at ? ('done' as const) : step.state })) }
 }
 
-test('the steps come in groups, a group done folds into one line, with the step count', async ($, on) => {
+test('a saved run reopens stopped: the progress, the groups done, current and to come, Reprendre', async ($, on) => {
   const w = world(on, { [storeKey(ROOT)]: doneUntil(planned, 'mr:12') })
   const ui = await open($)
-  expect((await ui.find({ type: 'Text', text: '✓ Préparation' }))?.text).toBe('✓ Préparation')
-  expect(await ui.find({ type: 'Text', text: /^Vérifier/ })).toBeUndefined()
-  expect((await ui.find({ type: 'Text', text: /^MR$/ }))?.text).toBe('MR')
-  expect((await ui.find({ type: 'Text', text: 'Livraison' }))?.text).toBe('Livraison')
-  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.text).toBe('2/9 étapes · 1 MR')
-  expect(await labelOf(ui, 'execute')).toBe('Merger 1 MR et créer la MR')
+  expect(await progressOf(ui)).toBe('Arrêté : !12 Connexion 2/10')
+  const phone = await $.ui.mount({ ...PANE, surface: 'mobile' })
+  expect((await phone.find({ type: 'Progress' }))?.props).toMatchObject({ label: 'Arrêté : !12 Connexion', value: 0.2, valueText: '2/10', color: 'error' })
+  await phone.unmount()
+  expect((await ui.find({ type: 'Text', text: '✓ Préparation' }))?.props.color).toBe('success')
+  expect(await ui.find({ type: 'Text', text: /^Vérifi/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: '◐ MR' }))?.props.weight).toBe('semibold')
+  expect(await infoOf(ui, 'step-pipeline')).toBe('○ Pipeline')
+  expect((await ui.find({ type: 'Text', text: '○ Livraison' }))?.text).toBe('○ Livraison')
+  expect(await infoOf(ui, 'step-tag')).toBeUndefined()
+  expect(await labelOf(ui, 'resume')).toBe('Reprendre')
+  expect(await labelOf(ui, 'abandon')).toBe('Abandonner')
+  expect(await ui.find({ type: 'Button', key: 'fix-conflict' })).toBeUndefined()
   expect(w.lines.some(line => line.startsWith('git fetch'))).toBe(false)
   await ui.unmount()
 })
 
-test('the step button names the action of the step', async ($, on) => {
-  world(on, { [storeKey(ROOT)]: doneUntil(planned, 'delete-branch') })
+test('while the steps run, the progress names the action under way and only a greyed Abandonner shows', async ($, on) => {
+  const { gate, release } = gated()
+  const w = world(on, { [storeKey(ROOT)]: planned })
   const ui = await open($)
-  expect((await ui.find({ type: 'Text', text: '✓ MR' }))?.text).toBe('✓ MR')
-  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.text).toBe('8/9 étapes · 1 MR')
-  expect(await labelOf(ui, 'execute')).toBe('Supprimer la branche')
+  w.gate = gate
+  const resuming = ui.press({ key: 'resume' })
+  await until(() => w.lines.includes(BRANCH_FETCH))
+  expect(await progressOf(ui)).toBe('Vérifications 0/10')
+  const phone = await $.ui.mount({ ...PANE, surface: 'mobile' })
+  expect((await phone.find({ type: 'Progress' }))?.props.color).toBeUndefined()
+  await phone.unmount()
+  expect(await ui.find({ type: 'Button', key: 'resume' })).toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'abandon' }))?.props.dimColor).toBe(true)
+  release()
+  await resuming
+  expect(await isEnded(ui)).toBe(true)
   await ui.unmount()
 })
 
 const MR13: Mr = { ...MR12, iid: 13, title: 'Export', sourceBranch: 'feature/PROJ-13-export', webUrl: 'https://gitlab.example.com/group/app/-/merge_requests/13', ticket: 'PROJ-13' }
-const twoMrs = planRun('hotfix', '3.12.1', [MR12, MR13], cfg, null, 1)
 const GITLAB_MAIN = { ...GITLAB, 'api projects/42/merge_requests/13': rawMr(13, 'feature/PROJ-13-export', 'main', 'Export', 'bob') }
+// Both MRs aim at main: a hotfix can take them.
+const GITLAB_TWO = { ...GITLAB_MAIN, 'api projects/42/merge_requests?state=opened&target_branch=main&per_page=100&page=1': [{ iid: 12, draft: false }, { iid: 13, draft: false }] }
 // The run branch and the MRs' branches on origin, as the merge steps fetch them.
 const ON_ORIGIN: Partial<World> = { taken: [], onOrigin: ['hotfix/3.12.1', 'feature/PROJ-12-login', 'feature/PROJ-13-export'] }
 const mergesOf = (w: World, source: string) => w.lines.filter(line => line.startsWith('git merge ') && line.endsWith(`origin/${source}`))
+const pipelineReads = (w: World) => w.lines.filter(line => line === `glab ${MR90}`).length
 
-test('one press on the MR group merges both MRs, has Claude write the changelog and creates the MR with it', async ($, on) => {
-  const w = world(on, { [storeKey(ROOT)]: doneUntil(twoMrs, 'mr:12') }, { ...ON_ORIGIN, gitlab: { ...GITLAB_MAIN } })
+// The form filled for a hotfix of both MRs, then Lancer.
+async function launchTwo(ui: Mounted & Pick<Awaited<ReturnType<typeof open>>, 'press'>): Promise<void> {
+  await ui.press({ key: 'mr-12' })
+  await ui.press({ key: 'mr-13' })
+  await ui.press({ key: 'launch' })
+}
+
+test('a hotfix of 2 MRs: one press on Lancer goes to the end screen, MR created, tag put, tickets moved', { options: JIRA }, async ($, on) => {
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO }, tools: [{ name: 'mcp__atlassian-example__getJiraIssue' } as ToolInfo] })
+  const statuses = jira(on)
   const ui = await open($)
-  expect(await labelOf(ui, 'execute')).toBe('Merger les 2 MR et créer la MR')
-  await ui.press({ key: 'execute' })
+  await launchTwo(ui)
+  expect(await isEnded(ui)).toBe(true)
   expect(mergesOf(w, 'feature/PROJ-12-login')).toHaveLength(1)
   expect(mergesOf(w, 'feature/PROJ-13-export')).toHaveLength(1)
   expect(w.posted.map(body => body.description)).toEqual([cleanReply(BUSINESS)])
-  expect((await ui.find({ type: 'Text', text: '✓ MR' }))?.text).toBe('✓ MR')
-  expect(await infoOf(ui, 'step-merge-main')).toBe('○ Merge dans main')
-  expect(await labelOf(ui, 'execute')).toBe('Merger dans main')
+  expect(pipelineReads(w)).toBe(1)
+  expect(w.lines).toContain('git push origin refs/tags/3.12.1')
+  expect(statuses).toEqual({ 'PROJ-12': 'Terminé', 'PROJ-13': 'Terminé' })
+  expect((await ui.find({ type: 'Text', text: /^PROJ-13/ }))?.text).toBe('PROJ-13 : En cours → Terminé')
   const saved = w.store.get(storeKey(ROOT)) as Run
-  expect(saved.technical).toBe(cleanReply(BUSINESS))
   expect(saved.mrUrl).toBe('https://gitlab.example.com/group/app/-/merge_requests/90')
+  expect(saved.pipeline).toEqual({ status: 'success', webUrl: PIPELINE_URL })
   await ui.unmount()
 })
 
-test('a conflict on the second MR stops the chain, Reprendre goes on from that MR', async ($, on) => {
-  const w = world(on, { [storeKey(ROOT)]: doneUntil(twoMrs, 'mr:12') }, { ...ON_ORIGIN, gitlab: { ...GITLAB_MAIN }, conflictOn: ['feature/PROJ-13-export'] })
+test('a running pipeline stops the chain off the lock, the check 30 s later goes on to the end', async ($, on) => {
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO, [MR90]: mr90('running') } })
   const ui = await open($)
-  await ui.press({ key: 'execute' })
+  await launchTwo(ui)
+  expect(await isEnded(ui)).toBe(false)
+  expect(await progressOf(ui)).toBe('En attente du pipeline 6/11')
+  expect((await ui.find({ type: 'Text', text: 'running' }))?.props.dimColor).toBe(true)
+  expect((await ui.find({ type: 'Link', text: PIPELINE_URL }))?.props.href).toBe(PIPELINE_URL)
+  expect((await ui.find({ type: 'Link', text: 'MR hotfix/3.12.1 → main' }))?.props.href).toBe('https://gitlab.example.com/group/app/-/merge_requests/90')
+  expect(await infoOf(ui, 'step-pipeline')).toBe('◐ Pipeline')
+  expect(await ui.find({ type: 'Button', key: 'resume' })).toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'abandon' }))?.props.dimColor).toBe(false)
+  await ui.press({ key: 'abandon' })
+  expect(await labelOf(ui, 'abandon')).toBe('Abandonner ?')
+  w.gitlab[MR90] = mr90('pending')
+  await w.clock.advance(30_000)
+  expect(pipelineReads(w)).toBe(2)
+  expect((await ui.find({ type: 'Text', text: 'pending' }))?.text).toBe('pending')
+  expect(await labelOf(ui, 'abandon')).toBe('Abandonner ?')
+  w.gitlab[MR90] = mr90('success')
+  await w.clock.advance(30_000)
+  expect(pipelineReads(w)).toBe(3)
+  expect(await isEnded(ui)).toBe(true)
+  await ui.unmount()
+})
+
+test('Abandonner during the wait drops the run, the check due then does nothing', async ($, on) => {
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO, [MR90]: mr90('running') } })
+  const ui = await open($)
+  await launchTwo(ui)
+  await ui.press({ key: 'abandon' })
+  await ui.press({ key: 'abandon' })
+  expect(w.store.get(storeKey(ROOT))).toBeUndefined()
+  await w.clock.advance(30_000)
+  expect(pipelineReads(w)).toBe(1)
+  expect((await ui.find({ type: 'Select', key: 'path' }))?.props.label).toBe('Parcours')
+  await ui.unmount()
+})
+
+test('a failed pipeline stops with its link, Reprendre reads it again', async ($, on) => {
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO, [MR90]: mr90('failed') } })
+  const ui = await open($)
+  await launchTwo(ui)
+  expect(await infoOf(ui, 'step-pipeline')).toBe('✗ Pipeline')
+  expect((await ui.find({ type: 'Text', text: `Pipeline failed : ${PIPELINE_URL}` }))?.props.dimColor).toBe(true)
+  expect(await progressOf(ui)).toBe('Arrêté : Pipeline 6/11')
+  expect(await labelOf(ui, 'resume')).toBe('Reprendre')
+  await w.clock.advance(30_000)
+  expect(pipelineReads(w)).toBe(1)
+  w.gitlab[MR90] = mr90('success')
+  await ui.press({ key: 'resume' })
+  expect(pipelineReads(w)).toBe(2)
+  expect(await isEnded(ui)).toBe(true)
+  await ui.unmount()
+})
+
+test('no pipeline 5 minutes after the MR creation: the step passes and the chain ends', async ($, on) => {
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO, [MR90]: mr90(null) } })
+  const ui = await open($)
+  await launchTwo(ui)
+  expect(await progressOf(ui)).toBe('En attente du pipeline 6/11')
+  await w.clock.advance(4 * 60_000)
+  expect(await isEnded(ui)).toBe(false)
+  await w.clock.advance(60_000)
+  expect(await isEnded(ui)).toBe(true)
+  expect(pipelineReads(w)).toBe(11)
+  await ui.unmount()
+})
+
+test('a green branch pipeline does not count: an MR without head pipeline is awaited', async ($, on) => {
+  const branchPipelines = 'api projects/42/merge_requests/90/pipelines'
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO, [MR90]: mr90(null), [branchPipelines]: [{ status: 'success', web_url: PIPELINE_URL }] } })
+  const ui = await open($)
+  await launchTwo(ui)
+  expect(await progressOf(ui)).toBe('En attente du pipeline 6/11')
+  expect(w.lines).not.toContain(`glab ${branchPipelines}`)
+  w.gitlab[MR90] = mr90('success', 'old456')
+  await w.clock.advance(30_000)
+  expect(await progressOf(ui)).toBe('En attente du pipeline 6/11')
+  w.gitlab[MR90] = mr90('success')
+  await w.clock.advance(30_000)
+  expect(await isEnded(ui)).toBe(true)
+  await ui.unmount()
+})
+
+test('commits on the run branch after the pipeline: the merge into main is refused, Reprendre awaits the pipeline again', async ($, on) => {
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO }, heads: { 'hotfix/3.12.1': 'def456' } })
+  const ui = await open($)
+  await launchTwo(ui)
+  const detail = 'hotfix/3.12.1 a reçu des commits après le pipeline : Reprendre relira le pipeline'
+  expect(await progressOf(ui)).toBe('Arrêté : Pipeline 6/11')
+  expect((await ui.find({ type: 'Text', text: detail }))?.props.dimColor).toBe(true)
+  expect(mergesOf(w, 'hotfix/3.12.1')).toEqual([])
+  w.gitlab[MR90] = { sha: 'def456', head_pipeline: { sha: 'def456', status: 'running', web_url: PIPELINE_URL } }
+  await ui.press({ key: 'resume' })
+  expect(await progressOf(ui)).toBe('En attente du pipeline 6/11')
+  expect(mergesOf(w, 'hotfix/3.12.1')).toEqual([])
+  w.gitlab[MR90] = { sha: 'def456', head_pipeline: { sha: 'def456', status: 'success', web_url: PIPELINE_URL } }
+  await w.clock.advance(30_000)
+  expect(await isEnded(ui)).toBe(true)
+  await ui.unmount()
+})
+
+test('a check that throws still schedules the next one; Vérifier reads the pipeline at once', async ($, on) => {
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO, [MR90]: mr90('running') } })
+  const ui = await open($)
+  await launchTwo(ui)
+  expect(await labelOf(ui, 'check-pipeline')).toBe('Vérifier')
+  w.refusedWrites = 1
+  await w.clock.advance(30_000)
+  expect(w.refusedWrites).toBeLessThan(1)
+  expect(await progressOf(ui)).toBe('En attente du pipeline 6/11')
+  const reads = pipelineReads(w)
+  await w.clock.advance(30_000)
+  expect(pipelineReads(w)).toBe(reads + 1)
+  w.gitlab[MR90] = mr90('success')
+  await ui.press({ key: 'check-pipeline' })
+  expect(pipelineReads(w)).toBe(reads + 2)
+  expect(await isEnded(ui)).toBe(true)
+  await w.clock.advance(60_000)
+  expect(pipelineReads(w)).toBe(reads + 2)
+  await ui.unmount()
+})
+
+test('a run awaiting its pipeline is taken up at the start even with its pane hidden', async ($, on) => {
+  const awaiting = { ...setStep(doneUntil(planned, 'pipeline'), 'pipeline', 'running'), mrUrl: 'https://gitlab.example.com/group/app/-/merge_requests/90', mrAt: 1 }
+  const w = world(on, { [storeKey(ROOT)]: awaiting }, { ...ON_ORIGIN })
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  await w.clock.settle()
+  expect(pipelineReads(w)).toBe(1)
+  expect((w.store.get(storeKey(ROOT)) as Run).steps.every(step => step.state === 'done')).toBe(true)
+  expect(w.opened).toEqual([])
+})
+
+test('Abandonner while a check falls due: nothing reads the pipeline or saves the run afterwards', async ($, on) => {
+  const { gate, release } = gated()
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO, [MR90]: mr90('running') } })
+  const ui = await open($)
+  await launchTwo(ui)
+  await ui.press({ key: 'abandon' })
+  w.lsGate = gate
+  const abandoning = ui.press({ key: 'abandon' })
+  await until(() => w.lines.some(line => line.startsWith('git ls-remote')))
+  await w.clock.advance(30_000)
+  release()
+  await abandoning
+  w.lsGate = null
+  w.gitlab[MR90] = mr90('success')
+  await w.clock.advance(90_000)
+  expect(pipelineReads(w)).toBe(1)
+  expect(w.store.get(storeKey(ROOT))).toBeUndefined()
+  expect((await ui.find({ type: 'Select', key: 'path' }))?.props.label).toBe('Parcours')
+  await ui.unmount()
+})
+
+test('/ez-flow while steps run brings the pane forward without reloading the run from the store', async ($, on) => {
+  const { gate, release } = gated()
+  const w = world(on, { [storeKey(ROOT)]: planned })
+  const ui = await open($)
+  w.gate = gate
+  const resuming = ui.press({ key: 'resume' })
+  await until(() => w.lines.includes(BRANCH_FETCH))
+  w.store.set(storeKey(ROOT), { ...planned, tag: '3.12.9' })
+  await $.command.run({ command: 'ez-flow', args: '' } as CommandRunInput)
+  expect((await ui.find({ type: 'Text', text: /^🔥 Hotfix / }))?.text).toBe('🔥 Hotfix 3.12.1')
+  release()
+  await resuming
+  expect(await isEnded(ui)).toBe(true)
+  expect((w.store.get(storeKey(ROOT)) as Run).tag).toBe('3.12.1')
+  await ui.unmount()
+})
+
+test('a conflict on the second MR stops the chain, one press on Reprendre ends the path', async ($, on) => {
+  const w = world(on, {}, { gitlab: { ...GITLAB_TWO }, conflictOn: ['feature/PROJ-13-export'] })
+  const ui = await open($)
+  await launchTwo(ui)
   expect(await infoOf(ui, 'step-mr:12')).toBe('✓ !12 Connexion')
   expect(await infoOf(ui, 'step-mr:13')).toBe('✗ !13 Export')
   expect((await ui.find({ type: 'Text', text: 'a.php' }))?.props.dimColor).toBe(true)
-  expect(await labelOf(ui, 'execute')).toBe('Reprendre')
+  expect(await progressOf(ui)).toBe('Arrêté : !13 Export 3/11')
+  expect(await labelOf(ui, 'resume')).toBe('Reprendre')
   expect(await labelOf(ui, 'fix-conflict')).toBe('🤖 Corriger le conflit avec Claude')
   expect(w.posted).toEqual([])
   w.isMerging = false
   w.conflictOn = []
-  await ui.press({ key: 'execute' })
+  await ui.press({ key: 'resume' })
   expect(mergesOf(w, 'feature/PROJ-12-login')).toHaveLength(1)
   expect(mergesOf(w, 'feature/PROJ-13-export')).toHaveLength(1)
   expect(w.posted).toHaveLength(1)
-  expect((await ui.find({ type: 'Text', text: '✓ MR' }))?.text).toBe('✓ MR')
+  expect(await isEnded(ui)).toBe(true)
   await ui.unmount()
 })
 
-test('Claude down stops the chain at the changelog, Réessayer drafts it again and goes on', async ($, on) => {
+test('Claude down stops the chain at the changelog, Reprendre drafts it again and goes on', async ($, on) => {
   const w = world(on, { [storeKey(ROOT)]: doneUntil(planned, 'mr:12') }, { ...ON_ORIGIN, isModelDown: true })
   const ui = await open($)
-  await ui.press({ key: 'execute' })
+  await ui.press({ key: 'resume' })
   expect(await infoOf(ui, 'step-mr:12')).toBe('✓ !12 Connexion')
   expect(await infoOf(ui, 'step-changelog')).toBe('✗ Changelog technique')
   expect((await ui.find({ type: 'Text', text: /^Claude n'a pas/ }))?.text).toBe("Claude n'a pas rédigé le changelog (api-error)")
-  expect(await labelOf(ui, 'execute')).toBe('Réessayer')
+  expect(await progressOf(ui)).toBe('Arrêté : Changelog technique 3/10')
+  expect(await labelOf(ui, 'resume')).toBe('Reprendre')
   expect(w.posted).toEqual([])
   w.isModelDown = false
-  await ui.press({ key: 'execute' })
+  await ui.press({ key: 'resume' })
   expect(w.posted.map(body => body.description)).toEqual([cleanReply(BUSINESS)])
-  expect((await ui.find({ type: 'Text', text: '✓ MR' }))?.text).toBe('✓ MR')
+  expect(await isEnded(ui)).toBe(true)
+  await ui.unmount()
+})
+
+test('a run saved by 1.5 without the pipeline step, stopped at the merge into main, reloads stopped and ends without a pipeline', async ($, on) => {
+  const legacy = { ...planned, steps: planned.steps.filter(step => step.id !== 'pipeline') }
+  const stopped = setStep(doneUntil(legacy, 'merge-main'), 'merge-main', 'failed', 'push refusé')
+  const w = world(on, { [storeKey(ROOT)]: JSON.parse(JSON.stringify(stopped)) }, { ...ON_ORIGIN })
+  const ui = await open($)
+  expect(await progressOf(ui)).toBe('Arrêté : Merge dans main 5/9')
+  expect(await labelOf(ui, 'resume')).toBe('Reprendre')
+  await w.clock.settle()
+  expect(w.lines.some(line => line.startsWith('git fetch') || line.startsWith('glab'))).toBe(false)
+  await ui.press({ key: 'resume' })
+  expect(await isEnded(ui)).toBe(true)
+  expect(pipelineReads(w)).toBe(0)
+  await ui.unmount()
+})
+
+test('a run reloaded while its pipeline was awaited checks it again on its own after a restart', async ($, on) => {
+  const awaiting = { ...setStep(doneUntil(planned, 'pipeline'), 'pipeline', 'running'), mrUrl: 'https://gitlab.example.com/group/app/-/merge_requests/90', mrAt: 1 }
+  const w = world(on, { [storeKey(ROOT)]: awaiting }, { ...ON_ORIGIN, isRestored: true })
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  await w.clock.settle()
+  expect(pipelineReads(w)).toBe(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await isEnded(ui)).toBe(true)
+  await ui.unmount()
+})
+
+test('preprod: no pipeline step, one press on Lancer goes to the end', { options: PREPRODS }, async ($, on) => {
+  const found = 'api projects/42/merge_requests?state=opened&source_branch=feature%2Fdeploy-preprod&target_branch=develop'
+  const gitlab = { ...GITLAB, [found]: [{ iid: 90, web_url: 'https://gitlab.example.com/group/app/-/merge_requests/90', description: '' }] }
+  const w = world(on, {}, { gitlab })
+  const ui = await open($)
+  await ui.select({ key: 'path', value: 'preprod' })
+  await ui.press({ key: 'mr-13' })
+  await ui.press({ key: 'launch' })
+  expect(await isEnded(ui)).toBe(true)
+  const saved = w.store.get(storeKey(ROOT)) as Run
+  expect(saved.steps.map(step => step.id)).toEqual(['check', 'preprod-branch', 'mr:13', 'changelog', 'preprod-mr', 'tag'])
+  expect(mergesOf(w, 'feature/PROJ-13-export')).toHaveLength(1)
+  expect(w.lines).toContain('git push origin refs/tags/3.13.0-rc0')
+  expect(pipelineReads(w)).toBe(0)
   await ui.unmount()
 })
 
@@ -489,9 +766,6 @@ test('a run saved with the former long labels shows the short ones, each MR a li
   expect(await infoOf(ui, 'step-changelog')).toBe('○ Changelog technique')
   expect(await infoOf(ui, 'step-branch-mr')).toBe('○ MR hotfix/3.12.1 → main')
   expect((await ui.find({ type: 'Link', text: 'MR hotfix/3.12.1 → main' }))?.props.href).toBe(saved.mrUrl)
-  expect(await infoOf(ui, 'step-tag')).toBe('○ Tag 3.12.1')
-  expect(await infoOf(ui, 'step-merge-develop')).toBe('○ Merge dans develop')
-  expect(await infoOf(ui, 'step-delete-branch')).toBe('○ Suppression de hotfix/3.12.1')
   await ui.unmount()
 })
 
@@ -500,17 +774,18 @@ test('a saved run reopens on its failed step with Reprendre', async ($, on) => {
   world(on, { [storeKey(ROOT)]: failed })
   const ui = await open($)
   expect(await infoOf(ui, 'step-branch')).toBe('✗ Branche hotfix/3.12.1')
-  expect((await ui.find({ type: 'Text', text: /Branche/ }))?.props).toMatchObject({ color: 'error', weight: 'semibold' })
-  expect((await ui.find({ type: 'Text', text: /Vérifications/ }))?.props.color).toBe('success')
+  expect((await ui.find({ type: 'Text', text: /^✗ Branche/ }))?.props).toMatchObject({ color: 'error', weight: 'semibold' })
+  expect((await ui.find({ type: 'Text', text: /^✓ Vérifications/ }))?.props.color).toBe('success')
   expect((await ui.find({ type: 'Text', text: 'push refusé' }))?.text).toBe('push refusé')
-  expect((await ui.find({ type: 'Button', key: 'execute' }))?.props.label).toBe('Reprendre')
+  expect(await progressOf(ui)).toBe('Arrêté : Branche hotfix/3.12.1 1/10')
+  expect(await labelOf(ui, 'resume')).toBe('Reprendre')
   await ui.unmount()
 })
 
 test('a step left running by a dead session offers Reprendre', async ($, on) => {
   world(on, { [storeKey(ROOT)]: setStep(planned, 'check', 'running') })
   const ui = await open($)
-  expect((await ui.find({ type: 'Button', key: 'execute' }))?.props.label).toBe('Reprendre')
+  expect(await labelOf(ui, 'resume')).toBe('Reprendre')
   await ui.unmount()
 })
 
@@ -531,7 +806,7 @@ test('Abandonner asks a second press, then forgets the saved run', async ($, on)
 test('the check refuses a run branch already on origin, left by a run abandoned on the same tag', async ($, on) => {
   world(on, { [storeKey(ROOT)]: planned }, { taken: [] })
   const ui = await open($)
-  await ui.press({ key: 'execute' })
+  await ui.press({ key: 'resume' })
   expect((await ui.find({ type: 'Text', text: /^hotfix\/3\.12\.1 existe/ }))?.text).toBe(
     'hotfix/3.12.1 existe déjà sur origin : supprimez-la ou choisissez un autre tag',
   )
@@ -634,14 +909,15 @@ test('while the opening fetch runs, no tag is proposed and Lancer is greyed', as
 
 test('a tag typed while the form fetches again is kept once the fetch ends', async ($, on) => {
   const { gate, release } = gated()
-  const w = world(on)
+  // The run branch on origin already: the check stops the run, Abandonner stays.
+  const w = world(on, {}, { taken: [] })
   const ui = await open($)
   await ui.press({ key: 'launch' })
   w.gate = gate
   await ui.press({ key: 'abandon' })
   const abandoning = ui.press({ key: 'abandon' })
-  await until(() => w.lines.filter(line => line === BRANCH_FETCH).length === 2)
-  expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(2)
+  await until(() => w.lines.filter(line => line === BRANCH_FETCH).length === 3)
+  expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(3)
   await ui.input({ key: 'tag', text: '3.12.7', kind: 'change' })
   release()
   await abandoning
@@ -669,7 +945,8 @@ test('a pane the app restores with its saved run reopens on that run', async ($,
   await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
   await w.clock.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await labelOf(ui, 'execute')).toBe('Vérifier')
+  expect(await labelOf(ui, 'resume')).toBe('Reprendre')
+  expect(w.lines.some(line => line.startsWith('git fetch'))).toBe(false)
   await ui.unmount()
 })
 
@@ -759,12 +1036,13 @@ test('the end screen shows why the business changelog was not written', async ($
   await ui.unmount()
 })
 
-test('two quick presses on Exécuter run the step once', async ($, on) => {
+test('two quick presses on Reprendre run the steps once', async ($, on) => {
   const w = world(on, { [storeKey(ROOT)]: planned })
   const ui = await open($)
-  await Promise.all([ui.press({ key: 'execute' }), ui.press({ key: 'execute' })])
+  await Promise.all([ui.press({ key: 'resume' }), ui.press({ key: 'resume' })])
   expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(1)
-  expect(await infoOf(ui, 'step-check')).toBe('✓ Vérifications')
+  expect(w.posted).toHaveLength(1)
+  expect(await isEnded(ui)).toBe(true)
   await ui.unmount()
 })
 
@@ -783,10 +1061,10 @@ test('the jira step tries the detection again: a connector connected since moves
     return body({ success: true })
   })
   const ui = await open($)
-  await ui.press({ key: 'execute' })
+  await ui.press({ key: 'resume' })
   expect(await infoOf(ui, 'step-jira')).toBe('✗ Tickets → Terminé')
   w.tools = [{ name: 'mcp__atlassian-example__getJiraIssue' } as ToolInfo]
-  await ui.press({ key: 'execute' })
+  await ui.press({ key: 'resume' })
   expect((await ui.find({ type: 'Text', text: 'Terminé' }))?.text).toBe('Terminé')
   expect((await ui.find({ type: 'Text', text: /^PROJ-12/ }))?.text).toBe('PROJ-12 : En cours → Terminé')
   expect((w.store.get(storeKey(ROOT)) as Run).moved).toEqual([{ key: 'PROJ-12', from: 'En cours', to: 'Terminé' }])
@@ -830,7 +1108,7 @@ test('another mod opens the pane through /ez-flow with the saved run, then close
   await caller.press({ key: 'toggle' })
   expect(w.opened).toEqual(['ez-flow'])
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Button', key: 'execute' }))?.props.label).toBe('Reprendre')
+  expect(await labelOf(ui, 'resume')).toBe('Reprendre')
   await ui.unmount()
   await caller.press({ key: 'toggle' })
   expect(calls).toEqual(['close ez-flow'])
@@ -857,7 +1135,7 @@ test('/ez-flow brings its pane forward from behind another tab, and only opens i
   expect(w.opened).toEqual(['ez-flow', 'ez-flow'])
 })
 
-test('the tickets move on their own once the branch is deleted', async ($, on) => {
+test('Reprendre on the branch deletion moves the tickets in the same run', async ($, on) => {
   const withJira = readConfig({ atlassianServer: 'atlassian-example', jiraSite: 'example.atlassian.net' })
   const jiraRun = planRun('hotfix', '3.12.1', [MR12], withJira, null, 1)
   const todo = new Set(['delete-branch', 'jira'])
@@ -874,8 +1152,8 @@ test('the tickets move on their own once the branch is deleted', async ($, on) =
     return body({ success: true })
   })
   const ui = await open($)
-  expect(await labelOf(ui, 'execute')).toBe('Supprimer la branche')
-  await ui.press({ key: 'execute' })
+  expect(await progressOf(ui)).toMatch(/^Arrêté : Suppression de hotfix\/3\.12\.1 /)
+  await ui.press({ key: 'resume' })
   expect((w.store.get(storeKey(ROOT)) as Run).moved).toEqual([{ key: 'PROJ-12', from: 'En cours', to: 'Fermé 🏁' }])
   expect((await ui.find({ type: 'Text', text: /^PROJ-12/ }))?.text).toBe('PROJ-12 : En cours → Fermé 🏁')
   await ui.unmount()

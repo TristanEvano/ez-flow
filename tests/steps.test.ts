@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { readConfig } from '../hooks/config'
 import type { Mr } from '../hooks/mrs'
-import { isFinished, isRun, nextStep, planRun, setStep, storeKey } from '../hooks/steps'
+import { isAwaitingPipeline, isFinished, isRun, nextStep, planRun, setStep, storeKey } from '../hooks/steps'
 
 const mr = (iid: number, ticket: string | null): Mr => ({
   iid,
@@ -29,6 +29,7 @@ test('hotfix path', () => {
     'mr:13',
     'changelog',
     'branch-mr',
+    'pipeline',
     'merge-main',
     'tag',
     'merge-develop',
@@ -41,7 +42,8 @@ test('hotfix path', () => {
   expect(run.steps[2]?.label).toBe('Merger !12 dans hotfix/3.12.1 et supprimer sa branche')
   expect(run.steps[4]?.label).toBe('Rédiger le changelog technique')
   expect(run.steps[5]?.label).toBe('Créer la MR hotfix/3.12.1 → main')
-  expect(run.steps[10]?.label).toBe('Passer les tickets à Terminé')
+  expect(run.steps[6]?.label).toBe('Attendre le pipeline de la MR hotfix/3.12.1 → main')
+  expect(run.steps[11]?.label).toBe('Passer les tickets à Terminé')
   expect(run.steps.every(one => one.state === 'todo' && one.detail === null)).toBe(true)
 })
 
@@ -86,6 +88,16 @@ test('setStep is pure, keeps or clears the detail', () => {
   expect(run.steps[0]?.state).toBe('todo')
   expect(setStep(failed, 'check', 'running').steps[0]?.detail).toBe('boom')
   expect(setStep(failed, 'check', 'running', null).steps[0]?.detail).toBeNull()
+})
+
+test('isAwaitingPipeline: the pipeline step left running only', () => {
+  const run = planRun('hotfix', '3.12.1', [mr12], cfg, null, 1000)
+  const at = run.steps.findIndex(one => one.id === 'pipeline')
+  const before = { ...run, steps: run.steps.map((one, index) => (index < at ? { ...one, state: 'done' as const } : one)) }
+  expect(isAwaitingPipeline(before)).toBe(false)
+  expect(isAwaitingPipeline(setStep(before, 'pipeline', 'running'))).toBe(true)
+  expect(isAwaitingPipeline(setStep(before, 'pipeline', 'failed'))).toBe(false)
+  expect(isAwaitingPipeline(setStep(run, 'check', 'running'))).toBe(false)
 })
 
 test('isFinished once every step is done', () => {

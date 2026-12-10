@@ -26,6 +26,16 @@ const MR12: Mr = {
   ticket: 'PROJ-12',
 }
 
+const PIPELINE_URL = 'https://gitlab.example.com/group/app/-/pipelines/500'
+const HEAD_SHA = 'abc123'
+// An MR as GitLab reads it: its head commit and its head pipeline (null: none yet), on that commit unless told.
+const mrHead = (status: string | null, sha = HEAD_SHA) => ({
+  state: 'opened',
+  target_branch: 'main',
+  sha: HEAD_SHA,
+  head_pipeline: status === null ? null : { sha, status, web_url: PIPELINE_URL },
+})
+
 const ran = (stdout: string, exitCode = 0): ProcessRunResult => ({
   exitCode,
   stdout,
@@ -56,11 +66,12 @@ function world(conflictOn: string[] = []) {
     head: 'HEAD',
     mergeHead: false,
     unmerged: [] as string[],
-    commits: {} as Record<string, string>,
+    commits: { 'refs/remotes/origin/hotfix/3.12.1': HEAD_SHA } as Record<string, string>,
     targets: {} as Record<string, string>,
     sleeps: [] as number[],
     localTags: {} as Record<string, string>,
-    read: {} as Record<string, unknown>,
+    // The run's MR (!90) with its head pipeline passed on its head commit.
+    read: { '90': mrHead('success') } as Record<string, unknown>,
     mrs: [] as GitlabMr[],
     tickets: { 'PROJ-12': 'En cours' } as Record<string, string>,
     // Worktrees git lists, true once their folder is gone (prunable).
@@ -80,11 +91,14 @@ function world(conflictOn: string[] = []) {
     store: new Map<string, unknown>(),
     prompts: [] as string[],
     asked: [] as ModelCompleteRequest[],
+    // The clock as $.clock.now reads it.
+    now: 0,
     answer: { isAnswered: true, text: '```markdown\n## 3.12.1\n- PROJ-12\n```' } as unknown as ModelCompleteResult,
   }
   const git = (args: string[]): ProcessRunResult => {
     const line = args.join(' ')
     if (line === 'rev-parse --git-common-dir') return ran('.git\n')
+    if (/^rev-parse --verify --quiet refs\/remotes\/origin\/.+\^\{commit\}$/.test(line)) return commit(line.slice(27, -9))
     if (line.startsWith('rev-parse --verify --quiet refs/remotes/origin/')) return ran('', s.remote.has(line.slice(47)) || s.local.has(line.slice(47)) ? 0 : 1)
     if (line.startsWith('ls-remote --heads origin ')) return s.fetchError !== null ? { ...ran('', 128), stderr: s.fetchError } : ran(heads(args.slice(3)))
     if (line.startsWith('rev-list --ancestry-path ')) return ran(s.path.join('\n'))
@@ -197,7 +211,7 @@ function world(conflictOn: string[] = []) {
     },
     model: { complete: async (request: ModelCompleteRequest) => (s.asked.push(request), s.answer) },
     prompt: { submit: async (input: { text: string }) => (s.prompts.push(input.text), { text: input.text }) },
-    clock: { sleep: async (ms: number) => void s.sleeps.push(ms) },
+    clock: { sleep: async (ms: number) => void s.sleeps.push(ms), now: async () => s.now },
   } as unknown as EngineInterface
   return { engine, s }
 }
@@ -287,6 +301,66 @@ test('a whole hotfix with one MR', async () => {
   })
   expect(s.store.get(storeKey(ROOT))).toEqual(run)
   expect(run.worktree).toBe(null)
+  expect(s.lines).toContain('glab api projects/7/merge_requests/90')
+  expect(run.mrAt).toBe(0)
+  expect(run.pipelineSha).toBe(HEAD_SHA)
+})
+
+const atPipeline = (): Run => ({ ...doneUntil(hotfix(), 'pipeline'), mrUrl: 'https://gitlab.example.com/group/app/-/merge_requests/90', mrAt: 0 })
+const pipelineOf = (run: Run) => run.steps.find(step => step.id === 'pipeline')
+
+test('the pipeline step reads the MR head pipeline: going is awaited, manual or skipped passes, canceled stops', async () => {
+  const { engine, s } = world()
+  s.read['90'] = mrHead('running')
+  let run = await runStep(engine, ROOT, atPipeline(), cfg)
+  expect(pipelineOf(run)).toMatchObject({ state: 'running', detail: null })
+  expect(run.pipeline).toEqual({ status: 'running', webUrl: PIPELINE_URL })
+  expect(run.pipelineSha).toBeUndefined()
+  for (const status of ['manual', 'skipped']) {
+    s.read['90'] = mrHead(status)
+    run = await runStep(engine, ROOT, atPipeline(), cfg)
+    expect(pipelineOf(run)?.state).toBe('done')
+    expect(run.pipelineSha).toBe(HEAD_SHA)
+  }
+  s.read['90'] = mrHead('canceled')
+  run = await runStep(engine, ROOT, atPipeline(), cfg)
+  expect(pipelineOf(run)).toMatchObject({ state: 'failed', detail: `Pipeline canceled : ${PIPELINE_URL}` })
+})
+
+test('a head pipeline on another commit than the MR head, or none, is awaited like no pipeline', async () => {
+  const { engine, s } = world()
+  s.read['90'] = mrHead('success', 'old456')
+  let run = await runStep(engine, ROOT, atPipeline(), cfg)
+  expect(pipelineOf(run)?.state).toBe('running')
+  expect(run.pipeline).toBe(null)
+  s.read['90'] = mrHead(null)
+  run = await runStep(engine, ROOT, run, cfg)
+  expect(pipelineOf(run)?.state).toBe('running')
+})
+
+test('no pipeline: awaited 5 minutes after the MR creation, then the step passes on the MR head', async () => {
+  const { engine, s } = world()
+  s.read['90'] = mrHead(null)
+  s.now = 4 * 60_000
+  let run = await runStep(engine, ROOT, atPipeline(), cfg)
+  expect(pipelineOf(run)?.state).toBe('running')
+  s.now = 5 * 60_000
+  run = await runStep(engine, ROOT, run, cfg)
+  expect(pipelineOf(run)?.state).toBe('done')
+  expect(run.pipeline).toBe(null)
+  expect(run.pipelineSha).toBe(HEAD_SHA)
+})
+
+test('merge-main refuses a run branch moved since the pipeline passed: the pipeline step is to do again', async () => {
+  const { engine, s } = world()
+  s.commits['refs/remotes/origin/hotfix/3.12.1'] = 'def789'
+  s.remote.add('hotfix/3.12.1')
+  const run = await runStep(engine, ROOT, { ...doneUntil(hotfix(), 'merge-main'), pipelineSha: HEAD_SHA }, cfg)
+  const detail = 'hotfix/3.12.1 a reçu des commits après le pipeline : Reprendre relira le pipeline'
+  expect(run.steps.find(step => step.id === 'merge-main')).toMatchObject({ state: 'failed', detail })
+  expect(nextStep(run)).toMatchObject({ id: 'pipeline', state: 'todo', detail })
+  expect(run.pipelineSha).toBeUndefined()
+  expect(s.lines.some(line => line.startsWith('git merge '))).toBe(false)
 })
 
 test('a release to preprod', async () => {

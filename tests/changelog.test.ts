@@ -77,9 +77,15 @@ test('prompts carry the data and the rules', () => {
   for (const wanted of ['3.13.0', '## Contenu\n## Commandes', URL_12, URL_13, 'PROJ-12', 'Commandes à jouer', 'bin/console app:fix', '<données>']) {
     expect(technical).toContain(wanted)
   }
-  expect(technicalPrompt({ ...INPUT, template: '' })).toContain('structure libre')
+  expect(technicalPrompt({ ...INPUT, template: '' })).toContain('- 🐛[#TICKET](lien Jira) - [MR #N](lien de la MR) - Titre')
+  // One line per MR: the descriptions themselves stay out, only their commands are given.
+  expect(technical).not.toContain('Ajoute la connexion')
+  expect(technical).not.toContain('Montées de version')
+  expect(technical).toContain('Branche : chore/deps')
 
   const business = businessPrompt(INPUT)
+  expect(business).toContain('Évolutions et corrections fonctionnelles')
+  expect(business).toContain('Corrections et mises à jour techniques')
   for (const wanted of ['3.13.0', 'PROJ-12', 'Connexion par lien magique', 'Mise à jour des dépendances', 'maquette', '<données>']) {
     expect(business).toContain(wanted)
   }

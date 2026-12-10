@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Elements, EngineInterface, Register, RenderElement, UiPressArgument } from 'claude-code'
+import type { Elements, EngineInterface, Register, RenderElement, Timer, UiPressArgument } from 'claude-code'
 
 import type { Config } from './config'
 import { isJiraOn, readConfig } from './config'
@@ -8,7 +8,7 @@ import { candidates, glab, glabSetup, projectId } from './gitlab'
 import { detectJira } from './jira'
 import { matchesFilter } from './mrs'
 import { askConflictFix, dropRun, leftovers, loadRun, runStep, saveRun, writeChangelog } from './run'
-import { isFinished, nextStep, planRun, setStep } from './steps'
+import { isAwaitingPipeline, nextStep, planRun, setStep } from './steps'
 import { checkTag, parseTag, proposeTag, rcFor } from './version'
 import type { Draft, Kind, Mr, Run, Step, StepState } from '../types'
 
@@ -44,6 +44,7 @@ const GROUP_OF: Record<string, string> = {
   'preprod-branch': 'Préparation',
   changelog: 'MR',
   'branch-mr': 'MR',
+  pipeline: 'MR',
   'preprod-mr': 'MR',
   'merge-main': 'Livraison',
   tag: 'Livraison',
@@ -51,14 +52,8 @@ const GROUP_OF: Record<string, string> = {
   'delete-branch': 'Livraison',
   jira: 'Suivi',
 }
-const ACTION: Record<string, string> = {
-  check: 'Vérifier',
-  branch: 'Créer la branche',
-  'preprod-branch': 'Préparer la branche',
-  tag: 'Poser le tag',
-  'delete-branch': 'Supprimer la branche',
-  jira: 'Passer les tickets',
-}
+// The pipeline read again this often while it runs.
+const PIPELINE_MS = 30_000
 const EMPTY: Draft = {
   kind: 'hotfix',
   preprod: null,
@@ -79,7 +74,9 @@ const current = atom({ plugin: 'ez-flow', key: 'current' } as const, null)
 const busy = atom({ plugin: 'ez-flow', key: 'busy' } as const, false)
 const isAbandoning = atom({ plugin: 'ez-flow', key: 'isAbandoning' } as const, false)
 
-type Els = Pick<Elements['terminal'], 'Box' | 'Text' | 'Button' | 'Input' | 'Select' | 'Link'>
+type Els = Pick<Elements['terminal'], 'Box' | 'Text' | 'Button' | 'Input' | 'Select' | 'Link' | 'Progress'>
+// going: steps under way; awaiting: the pipeline's wait; stopped: a press on Reprendre needed.
+type Phase = 'going' | 'awaiting' | 'stopped'
 type View = { els: Els; draft: Draft; run: Run | null; isBusy: boolean; isAbandoning: boolean }
 
 // Options in force; Jira detected once found; the session's folder, its repository and its tags.
@@ -96,6 +93,8 @@ let hasLoaded = false
 let isLocked = false
 // The latest MR list asked for: an older answer arriving after it is dropped.
 let mrLoads = 0
+// The pipeline check scheduled, and for which run: one at a time.
+let pending: { key: string; timer: Timer } | null = null
 
 async function rootOf($: EngineInterface): Promise<string | null> {
   if (root === null) root = await repoRoot($, cwd)
@@ -152,6 +151,7 @@ async function loadPane($: EngineInterface): Promise<void> {
   if (saved === null) return startOver($, await glabProblem($, repo))
   await update($, isAbandoning, () => false)
   await update($, current, () => saved)
+  if (isAwaitingPipeline(saved)) schedulePipelineCheck($, saved, 0)
 }
 
 // A pane drawn but never filled (restored at start) is filled first; false when a saved run shows instead.
@@ -173,9 +173,16 @@ async function isPaneShown($: EngineInterface): Promise<boolean> {
   return panes.some(pane => pane.id === PANE && pane.isShown)
 }
 
-// A restored pane filled off the session's start, which never waits for glab or the fetch.
+// A restored pane filled off the session's start, which never waits for glab or the fetch; a run awaiting its pipeline
+// is loaded even with its pane hidden, so the wait goes on.
 async function loadRestored($: EngineInterface): Promise<void> {
-  if (!hasLoaded && (await isPaneShown($))) await loadPane($)
+  if (!hasLoaded && ((await isPaneShown($)) || (await isSavedAwaiting($)))) await loadPane($)
+}
+
+async function isSavedAwaiting($: EngineInterface): Promise<boolean> {
+  const repo = await rootOf($)
+  const saved = repo === null ? null : await loadRun($, repo)
+  return saved !== null && isAwaitingPipeline(saved)
 }
 
 function isOffered(kind: Kind): boolean {
@@ -295,15 +302,17 @@ function canLaunch(value: Draft): boolean {
   return isReady && value.tagError === null && parseTag(withRc(value.kind, value.tag)) !== null
 }
 
-async function launch($: EngineInterface): Promise<void> {
+// The run planned and saved; false when nothing was launched.
+async function launch($: EngineInterface): Promise<boolean> {
   const value = await read($, draft)
   const repo = await rootOf($)
-  if (repo === null || !canLaunch(value) || (await read($, current)) !== null) return
+  if (repo === null || !canLaunch(value) || (await read($, current)) !== null) return false
   const cfg = await jiraConfig($)
   const run = planRun(value.kind, withRc(value.kind, value.tag), chosenMrs(value), cfg, value.preprod, await $.clock.now())
   await saveRun($, repo, run)
   await update($, current, () => run)
   await update($, draft, () => EMPTY)
+  return true
 }
 
 // The current step: shown running while it runs, then with its outcome (runStep saves it).
@@ -312,7 +321,8 @@ async function execute($: EngineInterface): Promise<void> {
   const repo = await rootOf($)
   const step = run === null ? null : nextStep(run)
   if (run === null || repo === null || step === null) return
-  await update($, isAbandoning, () => false)
+  // A pipeline read again keeps a first press on Abandonner.
+  if (!isAwaitingPipeline(run)) await update($, isAbandoning, () => false)
   await update($, current, () => setStep(run, step.id, 'running'))
   const cfg = await jiraConfig($, step.id === 'jira')
   const after = await runStep($, repo, run, cfg)
@@ -328,31 +338,76 @@ async function draftChangelog($: EngineInterface, which: 'technical' | 'business
   await update($, current, () => after)
 }
 
-// The MR group's next step, the technical changelog drafted by Claude first when it waits for it; true once done.
-async function executeMrStep($: EngineInterface): Promise<boolean> {
+// The steps one after another, up to the end, the first that stops, or the pipeline's wait.
+async function drive($: EngineInterface): Promise<void> {
+  let isGoing = true
+  while (isGoing) isGoing = await advance($)
+}
+
+// The next step, the technical changelog drafted by Claude first when it waits for it; true once it is done.
+async function advance($: EngineInterface): Promise<boolean> {
   const run = await read($, current)
   const step = run === null ? null : nextStep(run)
-  if (run === null || step === null || groupOf(step) !== 'MR') return false
-  if (step.id === 'changelog' && run.technical === null) await draftChangelog($, 'technical')
-  if (step.id === 'changelog' && (await read($, current))?.technical === null) return false
+  if (run === null || step === null) return false
+  if (step.id === 'changelog' && run.technical === null) return draftTechnical($)
   await execute($)
-  return (await read($, current))?.steps.find(one => one.id === step.id)?.state === 'done'
+  const after = await read($, current)
+  if (after !== null && isAwaitingPipeline(after)) schedulePipelineCheck($, after, PIPELINE_MS)
+  return after?.steps.find(one => one.id === step.id)?.state === 'done'
 }
 
-// The MR group's steps in a row, up to the first that does not end done; pressed again, it goes on from there.
-async function executeMrGroup($: EngineInterface): Promise<void> {
-  let isGoing = true
-  while (isGoing) isGoing = await executeMrStep($)
+async function draftTechnical($: EngineInterface): Promise<boolean> {
+  await draftChangelog($, 'technical')
+  return (await read($, current))?.technical !== null
 }
 
-// The step pressed, then the tickets on their own once the step before them is done.
-async function executeThenTickets($: EngineInterface): Promise<void> {
-  const before = await read($, current)
-  const pressed = before === null ? null : nextStep(before)
-  await execute($)
+async function launchAndDrive($: EngineInterface): Promise<void> {
+  if (await launch($)) await drive($)
+}
+
+const runKey = (run: Run): string => `${run.tag}@${run.startedAt}`
+
+// The pipeline read again in ms, off the lock: Abandonner stays usable meanwhile.
+function schedulePipelineCheck($: EngineInterface, run: Run, ms: number): void {
+  const key = runKey(run)
+  if (pending?.key === key) return
+  pending?.timer.cancel()
+  pending = { key, timer: $.clock.after(ms, () => void checkPipeline($, key).catch(() => undefined)) }
+}
+
+function cancelPipelineCheck(): void {
+  pending?.timer.cancel()
+  pending = null
+}
+
+// One check; the next one scheduled whatever happens, as long as the run still awaits its pipeline.
+async function checkPipeline($: EngineInterface, key: string): Promise<void> {
+  if (pending?.key === key) pending = null
+  try {
+    await checkOnce($, key)
+  } finally {
+    await keepChecking($, key)
+  }
+}
+
+// The chain taken up again if the run shown is still the one awaited, neither abandoned nor finished.
+async function checkOnce($: EngineInterface, key: string): Promise<void> {
   const run = await read($, current)
-  const isDone = run?.steps.find(one => one.id === pressed?.id)?.state === 'done'
-  if (pressed?.id !== 'jira' && isDone && run !== null && nextStep(run)?.id === 'jira') await execute($)
+  if (run === null || runKey(run) !== key || !isAwaitingPipeline(run) || isLocked) return
+  await guarded($, () => drive($))
+}
+
+async function keepChecking($: EngineInterface, key: string): Promise<void> {
+  const run = await read($, current)
+  if (run !== null && runKey(run) === key && isAwaitingPipeline(run)) schedulePipelineCheck($, run, PIPELINE_MS)
+}
+
+// Vérifier: the pipeline read now, the check scheduled replaced.
+async function checkPipelineNow($: EngineInterface): Promise<void> {
+  const run = await read($, current)
+  if (run === null || isLocked) return
+  cancelPipelineCheck()
+  await checkPipeline($, runKey(run))
 }
 
 async function fixConflict($: EngineInterface): Promise<void> {
@@ -360,9 +415,12 @@ async function fixConflict($: EngineInterface): Promise<void> {
   if (run !== null) await askConflictFix($, run, config)
 }
 
+// The run dropped, its pipeline check cancelled and the pane emptied before the lock is given back.
 async function dropSaved($: EngineInterface): Promise<void> {
   const repo = await rootOf($)
   if (repo !== null) await dropRun($, repo, await read($, current))
+  cancelPipelineCheck()
+  await update($, current, () => null)
 }
 
 // Forgets the saved run and removes its worktree (undoes nothing) under the lock; the form reloads outside it.
@@ -553,43 +611,8 @@ function drawForm($: EngineInterface, v: View): RenderElement {
       {drawTagField($, v)}
       {drawMrField($, v)}
       {drawSummary(v, kind)}
-      {button(v, 'launch', 'Lancer', act($, () => launch($)), !canLaunch(v.draft))}
+      {button(v, 'launch', 'Lancer', act($, () => launchAndDrive($)), !canLaunch(v.draft))}
     </Box>
-  )
-}
-
-// The current step's button names its action; Reprendre once it stopped.
-function actionLabel(step: Step): string {
-  if (step.id === 'merge-main') return `Merger dans ${config.mainBranch}`
-  if (step.id === 'merge-develop') return `Merger dans ${config.developBranch}`
-  return ACTION[step.id] ?? 'Exécuter'
-}
-
-// The MR group's one button: the MRs left to merge, then the MR created (prod) or completed (preprod).
-function mrGroupLabel(run: Run): string {
-  const left = run.steps.filter(one => one.id.startsWith('mr:') && one.state !== 'done').length
-  const mr = run.kind === 'preprod' ? 'compléter la MR' : 'créer la MR'
-  if (left === 0) return run.kind === 'preprod' ? 'Compléter la MR' : 'Créer la MR'
-  return left === 1 ? `Merger 1 MR et ${mr}` : `Merger les ${left} MR et ${mr}`
-}
-
-function isStopped(v: View, step: Step): boolean {
-  return step.state === 'failed' || step.state === 'conflict' || (step.state === 'running' && !v.isBusy)
-}
-
-function executeLabel(v: View, run: Run, step: Step): string {
-  if (step.id === 'changelog' && step.state === 'failed') return 'Réessayer'
-  if (isStopped(v, step)) return 'Reprendre'
-  return groupOf(step) === 'MR' ? mrGroupLabel(run) : actionLabel(step)
-}
-
-function drawActions($: EngineInterface, v: View, run: Run, step: Step): RenderElement {
-  const work = groupOf(step) === 'MR' ? () => executeMrGroup($) : () => executeThenTickets($)
-  return (
-    <v.els.Box flexDirection="row" gap={1} marginTop={1}>
-      {button(v, 'execute', executeLabel(v, run, step), act($, work))}
-      {step.state === 'conflict' && button(v, 'fix-conflict', '🤖 Corriger le conflit avec Claude', act($, () => fixConflict($)))}
-    </v.els.Box>
   )
 }
 
@@ -619,18 +642,41 @@ function stepLabel(run: Run, step: Step): string {
     tag: `Tag ${run.tag}`,
     'merge-develop': `Merge dans ${config.developBranch}`,
     'delete-branch': `Suppression de ${b}`,
+    pipeline: 'Pipeline',
     jira: jiraLabel(run),
   }
   return labels[step.id] ?? step.label
 }
 
-// Where the step's label leads: its MR, or the run's MR once known.
+// What the run is doing at this step, for the progress bar.
+function actionOf(run: Run, step: Step): string {
+  if (step.id.startsWith('mr:')) return `Merge de !${step.id.slice(3)}`
+  const b = run.branch
+  const actions: Record<string, string> = {
+    check: 'Vérifications',
+    branch: `Création de ${b}`,
+    'preprod-branch': `Création de ${b}`,
+    changelog: 'Rédaction du changelog',
+    'branch-mr': 'Création de la MR',
+    'preprod-mr': 'Description de la MR',
+    pipeline: 'En attente du pipeline',
+    'merge-main': `Merge dans ${config.mainBranch}`,
+    tag: `Tag ${run.tag}`,
+    'merge-develop': `Merge dans ${config.developBranch}`,
+    'delete-branch': `Suppression de ${b}`,
+    jira: 'Tickets Jira',
+  }
+  return actions[step.id] ?? stepLabel(run, step)
+}
+
+// Where the step's label leads: its MR, the run's MR once known, or its last pipeline.
 function stepHref(run: Run, step: Step): string | null {
   if (step.id.startsWith('mr:')) return mrOfStep(run, step)?.webUrl ?? null
+  if (step.id === 'pipeline') return run.pipeline?.webUrl ?? null
   return step.id === 'branch-mr' || step.id === 'preprod-mr' ? run.mrUrl : null
 }
 
-function drawStep($: EngineInterface, v: View, run: Run, step: Step, isCurrent: boolean): RenderElement {
+function drawStep(v: View, run: Run, step: Step, isCurrent: boolean): RenderElement {
   const { Box, Link, Text } = v.els
   const label = stepLabel(run, step)
   const href = stepHref(run, step)
@@ -643,7 +689,6 @@ function drawStep($: EngineInterface, v: View, run: Run, step: Step, isCurrent: 
         </Text>
       </Box>
       {step.detail !== null && <Text dimColor>{step.detail}</Text>}
-      {isCurrent && drawActions($, v, run, step)}
     </Box>
   )
 }
@@ -652,16 +697,17 @@ function groupOf(step: Step): string {
   return step.id.startsWith('mr:') ? 'MR' : (GROUP_OF[step.id] ?? 'Suivi')
 }
 
-// A group done folds into one ✓ line.
-function drawGroup($: EngineInterface, v: View, run: Run, name: string, current: Step | null): RenderElement | null {
+// A group done folds into one ✓ line, one to come into one ○ line; the current one shows its steps.
+function drawGroup(v: View, run: Run, name: string, current: Step): RenderElement | null {
   const { Box, Text } = v.els
   const steps = run.steps.filter(one => groupOf(one) === name)
   if (steps.length === 0) return null
-  if (steps.every(one => one.state === 'done')) return <Text color="success">{`✓ ${name}`}</Text>
+  if (steps.every(one => one.state === 'done')) return <Text key={`group-${name}`} color="success">{`✓ ${name}`}</Text>
+  if (groupOf(current) !== name) return <Text key={`group-${name}`}>{`○ ${name}`}</Text>
   return (
-    <Box flexDirection="column">
-      <Text weight="semibold">{name}</Text>
-      {steps.map(one => drawStep($, v, run, one, one.id === current?.id))}
+    <Box key={`group-${name}`} flexDirection="column">
+      <Text weight="semibold">{`◐ ${name}`}</Text>
+      {steps.map(one => drawStep(v, run, one, one.id === current.id))}
     </Box>
   )
 }
@@ -671,19 +717,68 @@ function pathName(kind: Kind): string {
   return pathLabel(kind).split(' → ')[0] ?? kind
 }
 
+function phaseOf(v: View, run: Run): Phase {
+  if (isAwaitingPipeline(run)) return 'awaiting'
+  return v.isBusy ? 'going' : 'stopped'
+}
+
+// The action under way and the steps done; while the pipeline is awaited, its status and link beside it.
+function drawProgress(v: View, run: Run, step: Step, phase: Phase): RenderElement {
+  const { Box, Link, Progress, Text } = v.els
+  const done = run.steps.filter(one => one.state === 'done').length
+  const total = run.steps.length
+  const isStopped = phase === 'stopped'
+  const label = isStopped ? `Arrêté : ${stepLabel(run, step)}` : actionOf(run, step)
+  const pipeline = phase === 'awaiting' ? (run.pipeline ?? null) : null
+  return (
+    <Box flexDirection="column">
+      <Box key="progress" flexDirection="column">
+        <Progress label={label} value={done} max={total} valueText={`${done}/${total}`} color={isStopped ? 'error' : undefined} />
+      </Box>
+      {pipeline !== null && (
+        <Box key="pipeline" flexDirection="row" gap={1}>
+          <Text dimColor>{pipeline.status}</Text>
+          {pipeline.webUrl !== '' && <Link href={pipeline.webUrl}>{pipeline.webUrl}</Link>}
+        </Box>
+      )}
+    </Box>
+  )
+}
+
+// The run's MR, once created or found.
+function drawRunMr(v: View, run: Run): RenderElement | null {
+  if (run.mrUrl === null || run.mrUrl === '') return null
+  const target = run.kind === 'preprod' ? config.developBranch : config.mainBranch
+  return <v.els.Link href={run.mrUrl}>{`MR ${run.branch} → ${target}`}</v.els.Link>
+}
+
+// Reprendre and the conflict's fix only once the run stopped, Vérifier while the pipeline is awaited; Abandonner always.
+function drawButtons($: EngineInterface, v: View, step: Step, phase: Phase): RenderElement {
+  const isStopped = phase === 'stopped'
+  return (
+    <v.els.Box flexDirection="row" gap={1} marginTop={1}>
+      {isStopped && button(v, 'resume', 'Reprendre', act($, () => drive($)))}
+      {isStopped && step.state === 'conflict' && button(v, 'fix-conflict', '🤖 Corriger le conflit avec Claude', act($, () => fixConflict($)))}
+      {phase === 'awaiting' && button(v, 'check-pipeline', 'Vérifier', () => checkPipelineNow($))}
+      {button(v, 'abandon', v.isAbandoning ? 'Abandonner ?' : 'Abandonner', () => abandon($))}
+    </v.els.Box>
+  )
+}
+
 function drawRun($: EngineInterface, v: View, run: Run): RenderElement {
   const { Box, Text } = v.els
-  if (isFinished(run)) return drawEnd($, v, run)
   const step = nextStep(run)
-  const done = run.steps.filter(one => one.state === 'done').length
+  if (step === null) return drawEnd($, v, run)
+  const phase = phaseOf(v, run)
   return (
     <Box flexDirection="column" gap={1}>
       <Box flexDirection="column">
         <Text weight="bold">{`${pathName(run.kind)} ${run.tag}`}</Text>
-        <Text dimColor>{`${done}/${run.steps.length} étapes · ${run.mrs.length} MR`}</Text>
+        {drawProgress(v, run, step, phase)}
+        {drawRunMr(v, run)}
       </Box>
-      {GROUPS.map(name => drawGroup($, v, run, name, step))}
-      {button(v, 'abandon', v.isAbandoning ? 'Abandonner ?' : 'Abandonner', () => abandon($))}
+      <Box flexDirection="column">{GROUPS.map(name => drawGroup(v, run, name, step))}</Box>
+      {drawButtons($, v, step, phase)}
     </Box>
   )
 }
@@ -745,7 +840,8 @@ export const register: Register = (on, options) => {
     await update($, isAbandoning, () => false)
     await update($, draft, () => EMPTY)
     hasLoaded = false
-    await $.command.register({ name: 'ez-flow', description: 'Guide un hotfix ou une release gitflow, étape par étape' })
+    cancelPipelineCheck()
+    await $.command.register({ name: 'ez-flow', description: 'Mène un hotfix ou une release gitflow de bout en bout' })
     $.clock.after(0, () => void loadRestored($).catch(() => undefined))
     return started
   })
@@ -762,9 +858,10 @@ export const register: Register = (on, options) => {
     return { ...beneath, ezflow: { isPaneShown, closePane } }
   })
 
+  // While steps run, the pane is only brought forward: the run shown is the chain's, not the store's.
   on('command.run', { command: 'ez-flow' }, async $ => {
     await showPane($)
-    await loadPane($)
+    if (!isLocked) await loadPane($)
     return {}
   })
 

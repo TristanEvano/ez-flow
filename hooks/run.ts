@@ -1,4 +1,4 @@
-// Runs a run's steps one at a time, on the user's press: git in the run's worktree, GitLab, Jira, Claude for the changelogs.
+// Runs a run's steps one at a time: git in the run's worktree, GitLab, Jira, Claude for the changelogs.
 
 import type { EngineInterface, ModelCompleteResult } from 'claude-code'
 
@@ -30,7 +30,8 @@ import {
   tagHead,
   tags,
 } from './git'
-import { addLabel, createMr, deleteBranch, findMr, glab, projectId, pushRights, retarget, setDescription } from './gitlab'
+import type { Pipeline } from './gitlab'
+import { addLabel, createMr, deleteBranch, findMr, glab, headPipeline, projectId, pushRights, retarget, setDescription } from './gitlab'
 import { moveTickets, ticketTitle } from './jira'
 import type { Mr } from './mrs'
 import { isSha, targetsOf } from './mrs'
@@ -48,6 +49,10 @@ const NO_PROJECT = 'Projet GitLab introuvable'
 const TEMPLATES = '.gitlab/merge_request_templates/'
 const MERGED_PAUSES = 4
 const MERGED_PAUSE_MS = 1_500
+const PASSED = ['success', 'skipped', 'manual']
+const BROKEN = ['failed', 'canceled']
+// No pipeline this long after the MR's creation: the repository has no CI.
+const NO_CI_MS = 5 * 60_000
 
 const failed = (detail: string): Ended => ({ state: 'failed', detail })
 
@@ -105,6 +110,7 @@ async function perform($: EngineInterface, ctx: Ctx, step: Step): Promise<Ended>
     'preprod-branch': one => preprodBranch($, one),
     changelog: async one => (one.run.technical === null ? { state: 'todo', detail: null } : DONE),
     'branch-mr': one => branchMr($, one),
+    pipeline: one => awaitPipeline($, one),
     'preprod-mr': one => preprodMr($, one),
     'merge-main': one => mergeBranch($, one, one.config.mainBranch, 'merge-main'),
     tag: one => putTag($, one),
@@ -395,6 +401,8 @@ function jsonObject(text: string): Record<string, unknown> {
 async function mergeBranch($: EngineInterface, ctx: Ctx, target: string, id: StepId): Promise<Ended> {
   const fetched = await fetchBranches($, ctx.root, [target, ctx.run.branch])
   if (!fetched.ok) return ended(fetched)
+  const moved = id === 'merge-main' ? await movedSincePipeline($, ctx) : null
+  if (moved !== null) return moved
   const wt = await worktreeOf($, ctx)
   const done = await chain([() => detachAt($, wt, target), () => mergeInto($, wt, ctx.run.branch, target)])
   return withWorktree(done.ok ? await afterMerge($, ctx, id, wt) : ended(done), wt)
@@ -405,10 +413,50 @@ async function branchMr($: EngineInterface, ctx: Ctx): Promise<Ended> {
   const project = await projectId($, root)
   if (project === null) return failed(NO_PROJECT)
   const found = await findMr($, root, project, run.branch, config.mainBranch)
-  if (found !== null) return { ...DONE, patch: { mrUrl: found.webUrl } }
+  if (found !== null) return { ...DONE, patch: { mrUrl: found.webUrl, mrAt: await $.clock.now() } }
   const mr = { source: run.branch, target: config.mainBranch, title: mrTitle(run), description: run.technical ?? '', draft: false }
   const created = await createMr($, root, project, mr)
-  return 'error' in created ? failed(created.error) : { ...DONE, patch: { mrUrl: created.webUrl } }
+  return 'error' in created ? failed(created.error) : { ...DONE, patch: { mrUrl: created.webUrl, mrAt: await $.clock.now() } }
+}
+
+// The run's MR's head pipeline: passed, broken, or still going (the step left running, read again later).
+// The head commit it passed on is kept: merge-main checks the run's branch has not moved since.
+async function awaitPipeline($: EngineInterface, ctx: Ctx): Promise<Ended> {
+  const { root, run, config } = ctx
+  const project = await projectId($, root)
+  if (project === null) return failed(NO_PROJECT)
+  const iid = /\/merge_requests\/(\d+)/.exec(run.mrUrl ?? '')?.[1]
+  if (iid === undefined) return failed(`MR ${run.branch} → ${config.mainBranch} introuvable`)
+  const read = await headPipeline($, root, project, Number(iid))
+  if ('error' in read) return failed(`GitLab : ${read.error}`)
+  const end = read.pipeline === null ? await noPipeline($, run) : pipelineEnded(read.pipeline)
+  return end.state === 'done' && read.sha !== '' ? { ...end, patch: { ...end.patch, pipelineSha: read.sha } } : end
+}
+
+function pipelineEnded(pipeline: Pipeline): Ended {
+  const patch = { pipeline }
+  if (PASSED.includes(pipeline.status)) return { ...DONE, patch }
+  if (BROKEN.includes(pipeline.status)) return { ...failed(`Pipeline ${pipeline.status} : ${pipeline.webUrl}`), patch }
+  return { state: 'running', detail: null, patch }
+}
+
+// None on the MR's head yet: awaited NO_CI_MS after the MR's creation, then the step passes.
+async function noPipeline($: EngineInterface, run: Run): Promise<Ended> {
+  const now = await $.clock.now()
+  const since = run.mrAt ?? now
+  const patch = { mrAt: since, pipeline: null }
+  return now - since >= NO_CI_MS ? { ...DONE, patch } : { state: 'running', detail: null, patch }
+}
+
+// The run's branch on origin moved past the commit the pipeline passed on: the pipeline step to do again.
+// Null when it has not, or for a run saved without that commit.
+async function movedSincePipeline($: EngineInterface, ctx: Ctx): Promise<Ended | null> {
+  const { root, run } = ctx
+  if (run.pipelineSha === undefined) return null
+  const at = await git($, root, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${run.branch}^{commit}`])
+  if (at?.trim() === run.pipelineSha) return null
+  const detail = `${run.branch} a reçu des commits après le pipeline : Reprendre relira le pipeline`
+  return { ...failed(detail), patch: { steps: setStep(run, 'pipeline', 'todo', detail).steps, pipelineSha: undefined } }
 }
 
 async function preprodMr($: EngineInterface, ctx: Ctx): Promise<Ended> {

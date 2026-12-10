@@ -718,3 +718,23 @@ test('another mod opens the pane through /ez-flow with the saved run, then close
   expect(calls).toEqual(['close ez-flow'])
   await caller.unmount()
 })
+
+test('/ez-flow brings its pane forward from behind another tab, and only opens it when closed', async ($, on) => {
+  const w = world(on)
+  const closed: string[] = []
+  // Open behind another tab until closed; shown once opened again.
+  let isOpen = true
+  on('ui.panes', () => ({ value: isOpen ? [{ id: 'ez-flow', title: 'ez-flow', isShown: w.opened.length > 0, isFocused: false, isPlaced: true }] : [] }))
+  on('ui.close', (_, e) => {
+    closed.push(e.id)
+    isOpen = false
+    return { value: undefined }
+  })
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true })
+  await $.command.run({ command: 'ez-flow', args: '' } as CommandRunInput)
+  expect(closed).toEqual(['ez-flow'])
+  expect(w.opened).toEqual(['ez-flow'])
+  await $.command.run({ command: 'ez-flow', args: '' } as CommandRunInput)
+  expect(closed).toEqual(['ez-flow'])
+  expect(w.opened).toEqual(['ez-flow', 'ez-flow'])
+})

@@ -164,6 +164,13 @@ async function ensureLoaded($: EngineInterface): Promise<boolean> {
 }
 
 // The ez-flow pane shown already (restored by the app at start).
+// Opens the pane, or brings it forward from behind another pane's tab: an open of an open id only retitles it.
+async function showPane($: EngineInterface): Promise<void> {
+  const panes = await $.ui.panes().catch(() => [])
+  if (panes.some(pane => pane.id === PANE && !pane.isShown)) await $.ui.close({ id: PANE })
+  await $.ui.open({ id: PANE, title: TITLE })
+}
+
 async function isPaneShown($: EngineInterface): Promise<boolean> {
   const panes = await $.ui.panes().catch(() => [])
   return panes.some(pane => pane.id === PANE && pane.isShown)
@@ -685,7 +692,7 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: 'ez-flow' }, async $ => {
-    await $.ui.open({ id: PANE, title: TITLE })
+    await showPane($)
     await loadPane($)
     return {}
   })

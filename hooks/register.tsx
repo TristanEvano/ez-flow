@@ -20,12 +20,12 @@ const PATHS: Array<{ kind: Kind; label: string }> = [
   { kind: 'preprod', label: '👷 Release → preprod' },
 ]
 const PREPROD_HINT = 'Réglez les branches de preprod (/plugin configure ez-flow@claude-mods)'
-const STATE_LABEL: Record<StepState, string> = {
-  todo: 'à faire',
-  running: 'en cours',
+const STATE_MARK: Record<StepState, string> = {
+  todo: '○',
+  running: '◐',
   done: '✓',
-  failed: 'en échec',
-  conflict: 'en échec',
+  failed: '✗',
+  conflict: '✗',
 }
 const STATE_COLOR: Record<StepState, 'success' | 'error' | undefined> = {
   todo: undefined,
@@ -55,9 +55,6 @@ const ACTION: Record<string, string> = {
   check: 'Vérifier',
   branch: 'Créer la branche',
   'preprod-branch': 'Préparer la branche',
-  changelog: 'Valider le changelog',
-  'branch-mr': 'Créer la MR',
-  'preprod-mr': 'Compléter la MR',
   tag: 'Poser le tag',
   'delete-branch': 'Supprimer la branche',
   jira: 'Passer les tickets',
@@ -331,6 +328,23 @@ async function draftChangelog($: EngineInterface, which: 'technical' | 'business
   await update($, current, () => after)
 }
 
+// The MR group's next step, the technical changelog drafted by Claude first when it waits for it; true once done.
+async function executeMrStep($: EngineInterface): Promise<boolean> {
+  const run = await read($, current)
+  const step = run === null ? null : nextStep(run)
+  if (run === null || step === null || groupOf(step) !== 'MR') return false
+  if (step.id === 'changelog' && run.technical === null) await draftChangelog($, 'technical')
+  if (step.id === 'changelog' && (await read($, current))?.technical === null) return false
+  await execute($)
+  return (await read($, current))?.steps.find(one => one.id === step.id)?.state === 'done'
+}
+
+// The MR group's steps in a row, up to the first that does not end done; pressed again, it goes on from there.
+async function executeMrGroup($: EngineInterface): Promise<void> {
+  let isGoing = true
+  while (isGoing) isGoing = await executeMrStep($)
+}
+
 async function fixConflict($: EngineInterface): Promise<void> {
   const run = await read($, current)
   if (run !== null) await askConflictFix($, run, config)
@@ -534,52 +548,90 @@ function drawForm($: EngineInterface, v: View): RenderElement {
   )
 }
 
-function drawChangelog($: EngineInterface, v: View, run: Run): RenderElement {
-  const { Box, Text } = v.els
-  const write = act($, () => draftChangelog($, 'technical'))
-  if (run.technical === null) return button(v, 'write-technical', 'Rédiger avec Claude', write)
-  const text = run.technical
-  return (
-    <Box flexDirection="column">
-      <Text weight="semibold">Changelog technique</Text>
-      <Text>{text}</Text>
-      <Box flexDirection="row" gap={1}>
-        {button(v, 'regenerate', 'Régénérer', write)}
-        {button(v, 'copy-technical', 'Copier', press => copy($, text, press))}
-      </Box>
-    </Box>
-  )
-}
-
 // The current step's button names its action; Reprendre once it stopped.
 function actionLabel(step: Step): string {
-  if (step.id.startsWith('mr:')) return `Merger !${step.id.slice(3)}`
   if (step.id === 'merge-main') return `Merger dans ${config.mainBranch}`
   if (step.id === 'merge-develop') return `Merger dans ${config.developBranch}`
   return ACTION[step.id] ?? 'Exécuter'
 }
 
+// The MR group's one button: the MRs left to merge, then the MR created (prod) or completed (preprod).
+function mrGroupLabel(run: Run): string {
+  const left = run.steps.filter(one => one.id.startsWith('mr:') && one.state !== 'done').length
+  const mr = run.kind === 'preprod' ? 'compléter la MR' : 'créer la MR'
+  if (left === 0) return run.kind === 'preprod' ? 'Compléter la MR' : 'Créer la MR'
+  return left === 1 ? `Merger 1 MR et ${mr}` : `Merger les ${left} MR et ${mr}`
+}
+
+function isStopped(v: View, step: Step): boolean {
+  return step.state === 'failed' || step.state === 'conflict' || (step.state === 'running' && !v.isBusy)
+}
+
+function executeLabel(v: View, run: Run, step: Step): string {
+  if (step.id === 'changelog' && step.state === 'failed') return 'Réessayer'
+  if (isStopped(v, step)) return 'Reprendre'
+  return groupOf(step) === 'MR' ? mrGroupLabel(run) : actionLabel(step)
+}
+
 function drawActions($: EngineInterface, v: View, run: Run, step: Step): RenderElement {
-  const { Box } = v.els
-  const isStopped = step.state === 'failed' || step.state === 'conflict' || (step.state === 'running' && !v.isBusy)
+  const work = groupOf(step) === 'MR' ? () => executeMrGroup($) : () => execute($)
   return (
-    <Box flexDirection="column">
-      {step.id === 'changelog' && drawChangelog($, v, run)}
-      <Box flexDirection="row" gap={1}>
-        {button(v, 'execute', isStopped ? 'Reprendre' : actionLabel(step), act($, () => execute($)))}
-        {step.state === 'conflict' && button(v, 'fix-conflict', '🤖 Corriger le conflit avec Claude', act($, () => fixConflict($)))}
-      </Box>
-    </Box>
+    <v.els.Box flexDirection="row" gap={1} marginTop={1}>
+      {button(v, 'execute', executeLabel(v, run, step), act($, work))}
+      {step.state === 'conflict' && button(v, 'fix-conflict', '🤖 Corriger le conflit avec Claude', act($, () => fixConflict($)))}
+    </v.els.Box>
   )
 }
 
+function mrOfStep(run: Run, step: Step): Mr | undefined {
+  return run.mrs.find(mr => `mr:${mr.iid}` === step.id)
+}
+
+function jiraLabel(run: Run): string {
+  const cfg = detected ?? config
+  const last = (run.kind === 'preprod' ? cfg.preprodStatus : cfg.prodStatus).at(-1)
+  return last === undefined || last === '' ? 'Tickets Jira' : `Tickets → ${last}`
+}
+
+// A short label from the step's id: runs saved earlier keep their own long step.label.
+function stepLabel(run: Run, step: Step): string {
+  const mr = mrOfStep(run, step)
+  if (step.id.startsWith('mr:')) return mr === undefined ? `!${step.id.slice(3)}` : `!${mr.iid} ${shortTitle(mr.title)}`
+  const b = run.branch
+  const labels: Record<string, string> = {
+    check: 'Vérifications',
+    branch: `Branche ${b}`,
+    'preprod-branch': `Branche ${b}`,
+    changelog: 'Changelog technique',
+    'branch-mr': `MR ${b} → ${config.mainBranch}`,
+    'preprod-mr': `MR ${b}`,
+    'merge-main': `Merge dans ${config.mainBranch}`,
+    tag: `Tag ${run.tag}`,
+    'merge-develop': `Merge dans ${config.developBranch}`,
+    'delete-branch': `Suppression de ${b}`,
+    jira: jiraLabel(run),
+  }
+  return labels[step.id] ?? step.label
+}
+
+// Where the step's label leads: its MR, or the run's MR once known.
+function stepHref(run: Run, step: Step): string | null {
+  if (step.id.startsWith('mr:')) return mrOfStep(run, step)?.webUrl ?? null
+  return step.id === 'branch-mr' || step.id === 'preprod-mr' ? run.mrUrl : null
+}
+
 function drawStep($: EngineInterface, v: View, run: Run, step: Step, isCurrent: boolean): RenderElement {
-  const { Box, Text } = v.els
+  const { Box, Link, Text } = v.els
+  const label = stepLabel(run, step)
+  const href = stepHref(run, step)
   return (
     <Box flexDirection="column">
-      <Text weight={isCurrent ? 'semibold' : 'regular'} color={STATE_COLOR[step.state]}>
-        {`${step.label} · ${STATE_LABEL[step.state]}`}
-      </Text>
+      <Box key={`step-${step.id}`}>
+        <Text weight={isCurrent ? 'semibold' : 'regular'} color={STATE_COLOR[step.state]}>
+          {`${STATE_MARK[step.state]} `}
+          {href === null || href === '' ? label : <Link href={href}>{label}</Link>}
+        </Text>
+      </Box>
       {step.detail !== null && <Text dimColor>{step.detail}</Text>}
       {isCurrent && drawActions($, v, run, step)}
     </Box>
@@ -604,15 +656,22 @@ function drawGroup($: EngineInterface, v: View, run: Run, name: string, current:
   )
 }
 
+// The path's name without its target: 🔥 Hotfix, 🚀 Release, 👷 Release.
+function pathName(kind: Kind): string {
+  return pathLabel(kind).split(' → ')[0] ?? kind
+}
+
 function drawRun($: EngineInterface, v: View, run: Run): RenderElement {
   const { Box, Text } = v.els
   if (isFinished(run)) return drawEnd($, v, run)
   const step = nextStep(run)
-  const at = run.steps.findIndex(one => one.id === step?.id) + 1
+  const done = run.steps.filter(one => one.state === 'done').length
   return (
     <Box flexDirection="column" gap={1}>
-      <Text dimColor>{`${pathLabel(run.kind)} · ${run.tag} · ${run.mrs.length} MR`}</Text>
-      <Text>{`Étape ${at} / ${run.steps.length}`}</Text>
+      <Box flexDirection="column">
+        <Text weight="bold">{`${pathName(run.kind)} ${run.tag}`}</Text>
+        <Text dimColor>{`${done}/${run.steps.length} étapes · ${run.mrs.length} MR`}</Text>
+      </Box>
       {GROUPS.map(name => drawGroup($, v, run, name, step))}
       {button(v, 'abandon', v.isAbandoning ? 'Abandonner ?' : 'Abandonner', () => abandon($))}
     </Box>
@@ -631,7 +690,7 @@ function drawBusiness($: EngineInterface, v: View, run: Run): RenderElement {
   const write = act($, () => draftChangelog($, 'business'))
   const text = run.business
   return (
-    <Box flexDirection="column">
+    <Box flexDirection="column" gap={1}>
       <Text weight="semibold">Changelog métier</Text>
       {typeof run.businessError === 'string' && <Text color="error">{run.businessError}</Text>}
       {text === null && button(v, 'write-business', 'Rédiger avec Claude', write)}
@@ -644,12 +703,14 @@ function drawBusiness($: EngineInterface, v: View, run: Run): RenderElement {
 function drawEnd($: EngineInterface, v: View, run: Run): RenderElement {
   const { Box, Link, Text } = v.els
   return (
-    <Box flexDirection="column">
+    <Box flexDirection="column" gap={1}>
       <Text weight="semibold">Terminé</Text>
-      {endLines(run).map(line => (
-        <Text>{line}</Text>
-      ))}
-      {run.mrUrl !== null && <Link href={run.mrUrl}>{run.mrUrl}</Link>}
+      <Box flexDirection="column">
+        {endLines(run).map(line => (
+          <Text>{line}</Text>
+        ))}
+        {run.mrUrl !== null && <Link href={run.mrUrl}>{run.mrUrl}</Link>}
+      </Box>
       {drawBusiness($, v, run)}
       {button(v, 'new-release', 'Nouvelle release', () => forgetRun($))}
     </Box>

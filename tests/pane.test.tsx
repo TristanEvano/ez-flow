@@ -97,6 +97,13 @@ type World = {
   taken: string[]
   onOrigin: string[]
   toasts: string[]
+  // Merges of these source branches stop in conflict; isMerging while one waits for its resolution.
+  conflictOn: string[]
+  isMerging: boolean
+  // MRs moved onto a branch (iid → branch): GitLab marks them merged once that branch is pushed.
+  moved: Record<string, string>
+  // Bodies of the MRs created.
+  posted: Array<Record<string, unknown>>
 }
 
 function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
@@ -107,11 +114,36 @@ function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
   if (args === 'fetch --prune --no-tags origin') return w.fetchFails-- > 0 ? ran('', 128, FETCH_ERROR) : ran('')
   if (args === 'for-each-ref --format=%(refname:strip=3) --merged origin/main refs/ez-flow/tags') return ran(w.tags.main)
   if (args === 'for-each-ref --format=%(refname:strip=3) refs/ez-flow/tags') return ran(w.tags.all)
+  if (args === 'rev-parse --verify --quiet MERGE_HEAD') return ran('', w.isMerging ? 0 : 1)
+  if (args === 'diff --name-only --diff-filter=U') return ran(w.isMerging ? 'a.php' : '')
+  if (args.startsWith('merge ') && w.conflictOn.some(source => args.endsWith(`origin/${source}`))) return conflicted(w)
+  if (args.startsWith('push origin HEAD:refs/heads/')) pushed(w, args.slice('push origin HEAD:refs/heads/'.length))
   return ran('')
 }
 
-function glabAnswer(w: World, args: string): { value: ProcessRunResult } {
+function conflicted(w: World): { value: ProcessRunResult } {
+  w.isMerging = true
+  return ran('', 1)
+}
+
+function pushed(w: World, branch: string): void {
+  const merged = Object.entries(w.moved).filter(([, target]) => target === branch)
+  for (const [iid] of merged) w.gitlab[`api projects/42/merge_requests/${iid}`] = { state: 'merged', target_branch: branch }
+}
+
+// GitLab's writes: an MR moved onto a branch is recorded, an MR created answers its number and URL.
+function glabWrite(w: World, args: string, stdin: string | undefined): { value: ProcessRunResult } {
+  const body = JSON.parse(stdin ?? '{}') as Record<string, unknown>
+  const iid = /^api -X PUT projects\/42\/merge_requests\/(\d+) /.exec(args)?.[1]
+  if (iid !== undefined && typeof body.target_branch === 'string') w.moved[iid] = body.target_branch
+  if (!args.startsWith('api -X POST projects/42/merge_requests ')) return ran('{}')
+  w.posted.push(body)
+  return ran(JSON.stringify({ iid: 90, web_url: 'https://gitlab.example.com/group/app/-/merge_requests/90' }))
+}
+
+function glabAnswer(w: World, args: string, stdin?: string): { value: ProcessRunResult } {
   if (!w.hasGlab) return ran('', 127, 'exec: "glab": executable file not found in $PATH')
+  if (args.startsWith('api -X ')) return glabWrite(w, args, stdin)
   const body = w.gitlab[args]
   return body === undefined ? ran('', 1, 'HTTP 404') : ran(JSON.stringify(body))
 }
@@ -134,6 +166,10 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     taken: ['hotfix/3.12.1', 'release/3.13.0'],
     onOrigin: [],
     toasts: [],
+    conflictOn: [],
+    isMerging: false,
+    moved: {},
+    posted: [],
     ...w,
   }
   if (state.isRestored) on('ui.panes', () => ({ value: [{ id: 'ez-flow', title: 'ez-flow', isShown: true, isFocused: false, isPlaced: true }] }))
@@ -172,7 +208,7 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     const args = rest.join(' ')
     state.lines.push(e.argv.join(' '))
     if (args === 'fetch --prune --no-tags origin' && state.gate !== null) await state.gate
-    return tool === 'glab' ? glabAnswer(state, args) : gitAnswer(state, args)
+    return tool === 'glab' ? glabAnswer(state, args, e.init?.stdin) : gitAnswer(state, args)
   })
   return state
 }
@@ -274,7 +310,8 @@ test('in preprod, the rc is added at Lancer, not at each keystroke', { options: 
   expect(await isLaunchOff(ui)).toBe(false)
   await ui.press({ key: 'launch' })
   expect((w.store.get(storeKey(ROOT)) as Run).tag).toBe('4.0.10-rc7')
-  expect((await ui.find({ type: 'Text', text: /^👷 Release → preprod ·/ }))?.text).toBe('👷 Release → preprod · 4.0.10-rc7 · 0 MR')
+  expect((await ui.find({ type: 'Text', text: /^👷 Release / }))?.text).toBe('👷 Release 4.0.10-rc7')
+  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.text).toBe('0/5 étapes · 0 MR')
   await ui.unmount()
 })
 
@@ -310,12 +347,16 @@ test('the MR list filters on a ticket, Lancer then the step button passes check 
   expect((await ui.find({ type: 'Text', text: /^!12$/ }))?.props.weight).toBe('bold')
   expect((await ui.find({ type: 'Text', text: '· alice · PROJ-12' }))?.props.dimColor).toBe(true)
   await ui.press({ key: 'launch' })
-  expect((await ui.find({ type: 'Text', text: /^🔥 Hotfix → production ·/ }))?.text).toBe('🔥 Hotfix → production · 3.12.1 · 1 MR')
-  expect((await ui.find({ type: 'Text', text: /^Vérifier/ }))?.text).toBe('Vérifier main, develop, le tag et les droits · à faire')
+  expect((await ui.find({ type: 'Text', text: /^🔥 Hotfix / }))?.props.weight).toBe('bold')
+  expect((await ui.find({ type: 'Text', text: /^🔥 Hotfix / }))?.text).toBe('🔥 Hotfix 3.12.1')
+  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.props.dimColor).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.text).toBe('0/9 étapes · 1 MR')
+  expect(await ui.find({ type: 'Text', text: /^Étape/ })).toBeUndefined()
+  expect(await infoOf(ui, 'step-check')).toBe('○ Vérifications')
   expect(await labelOf(ui, 'execute')).toBe('Vérifier')
   await ui.press({ key: 'execute' })
-  expect((await ui.find({ type: 'Text', text: /^Vérifier/ }))?.text).toBe('Vérifier main, develop, le tag et les droits · ✓')
-  expect((await ui.find({ type: 'Text', text: /^Créer hotfix/ }))?.text).toBe('Créer hotfix/3.12.1 depuis main · à faire')
+  expect(await infoOf(ui, 'step-check')).toBe('✓ Vérifications')
+  expect(await infoOf(ui, 'step-branch')).toBe('○ Branche hotfix/3.12.1')
   expect(await labelOf(ui, 'execute')).toBe('Créer la branche')
   expect(w.lines).toContain(BRANCH_FETCH)
   expect(w.lines).toContain(TAG_FETCH)
@@ -362,8 +403,8 @@ test('the steps come in groups, a group done folds into one line, with the step 
   expect(await ui.find({ type: 'Text', text: /^Vérifier/ })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /^MR$/ }))?.text).toBe('MR')
   expect((await ui.find({ type: 'Text', text: 'Livraison' }))?.text).toBe('Livraison')
-  expect((await ui.find({ type: 'Text', text: /^Étape/ }))?.text).toBe('Étape 3 / 9')
-  expect(await labelOf(ui, 'execute')).toBe('Merger !12')
+  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.text).toBe('2/9 étapes · 1 MR')
+  expect(await labelOf(ui, 'execute')).toBe('Merger 1 MR et créer la MR')
   expect(w.lines.some(line => line.startsWith('git fetch'))).toBe(false)
   await ui.unmount()
 })
@@ -372,8 +413,85 @@ test('the step button names the action of the step', async ($, on) => {
   world(on, { [storeKey(ROOT)]: doneUntil(planned, 'delete-branch') })
   const ui = await open($)
   expect((await ui.find({ type: 'Text', text: '✓ MR' }))?.text).toBe('✓ MR')
-  expect((await ui.find({ type: 'Text', text: /^Étape/ }))?.text).toBe('Étape 9 / 9')
+  expect((await ui.find({ type: 'Text', text: /étapes/ }))?.text).toBe('8/9 étapes · 1 MR')
   expect(await labelOf(ui, 'execute')).toBe('Supprimer la branche')
+  await ui.unmount()
+})
+
+const MR13: Mr = { ...MR12, iid: 13, title: 'Export', sourceBranch: 'feature/PROJ-13-export', webUrl: 'https://gitlab.example.com/group/app/-/merge_requests/13', ticket: 'PROJ-13' }
+const twoMrs = planRun('hotfix', '3.12.1', [MR12, MR13], cfg, null, 1)
+const GITLAB_MAIN = { ...GITLAB, 'api projects/42/merge_requests/13': rawMr(13, 'feature/PROJ-13-export', 'main', 'Export', 'bob') }
+// The run branch and the MRs' branches on origin, as the merge steps fetch them.
+const ON_ORIGIN: Partial<World> = { taken: [], onOrigin: ['hotfix/3.12.1', 'feature/PROJ-12-login', 'feature/PROJ-13-export'] }
+const mergesOf = (w: World, source: string) => w.lines.filter(line => line.startsWith('git merge ') && line.endsWith(`origin/${source}`))
+
+test('one press on the MR group merges both MRs, has Claude write the changelog and creates the MR with it', async ($, on) => {
+  const w = world(on, { [storeKey(ROOT)]: doneUntil(twoMrs, 'mr:12') }, { ...ON_ORIGIN, gitlab: { ...GITLAB_MAIN } })
+  const ui = await open($)
+  expect(await labelOf(ui, 'execute')).toBe('Merger les 2 MR et créer la MR')
+  await ui.press({ key: 'execute' })
+  expect(mergesOf(w, 'feature/PROJ-12-login')).toHaveLength(1)
+  expect(mergesOf(w, 'feature/PROJ-13-export')).toHaveLength(1)
+  expect(w.posted.map(body => body.description)).toEqual([cleanReply(BUSINESS)])
+  expect((await ui.find({ type: 'Text', text: '✓ MR' }))?.text).toBe('✓ MR')
+  expect(await infoOf(ui, 'step-merge-main')).toBe('○ Merge dans main')
+  expect(await labelOf(ui, 'execute')).toBe('Merger dans main')
+  const saved = w.store.get(storeKey(ROOT)) as Run
+  expect(saved.technical).toBe(cleanReply(BUSINESS))
+  expect(saved.mrUrl).toBe('https://gitlab.example.com/group/app/-/merge_requests/90')
+  await ui.unmount()
+})
+
+test('a conflict on the second MR stops the chain, Reprendre goes on from that MR', async ($, on) => {
+  const w = world(on, { [storeKey(ROOT)]: doneUntil(twoMrs, 'mr:12') }, { ...ON_ORIGIN, gitlab: { ...GITLAB_MAIN }, conflictOn: ['feature/PROJ-13-export'] })
+  const ui = await open($)
+  await ui.press({ key: 'execute' })
+  expect(await infoOf(ui, 'step-mr:12')).toBe('✓ !12 Connexion')
+  expect(await infoOf(ui, 'step-mr:13')).toBe('✗ !13 Export')
+  expect((await ui.find({ type: 'Text', text: 'a.php' }))?.props.dimColor).toBe(true)
+  expect(await labelOf(ui, 'execute')).toBe('Reprendre')
+  expect(await labelOf(ui, 'fix-conflict')).toBe('🤖 Corriger le conflit avec Claude')
+  expect(w.posted).toEqual([])
+  w.isMerging = false
+  w.conflictOn = []
+  await ui.press({ key: 'execute' })
+  expect(mergesOf(w, 'feature/PROJ-12-login')).toHaveLength(1)
+  expect(mergesOf(w, 'feature/PROJ-13-export')).toHaveLength(1)
+  expect(w.posted).toHaveLength(1)
+  expect((await ui.find({ type: 'Text', text: '✓ MR' }))?.text).toBe('✓ MR')
+  await ui.unmount()
+})
+
+test('Claude down stops the chain at the changelog, Réessayer drafts it again and goes on', async ($, on) => {
+  const w = world(on, { [storeKey(ROOT)]: doneUntil(planned, 'mr:12') }, { ...ON_ORIGIN, isModelDown: true })
+  const ui = await open($)
+  await ui.press({ key: 'execute' })
+  expect(await infoOf(ui, 'step-mr:12')).toBe('✓ !12 Connexion')
+  expect(await infoOf(ui, 'step-changelog')).toBe('✗ Changelog technique')
+  expect((await ui.find({ type: 'Text', text: /^Claude n'a pas/ }))?.text).toBe("Claude n'a pas rédigé le changelog (api-error)")
+  expect(await labelOf(ui, 'execute')).toBe('Réessayer')
+  expect(w.posted).toEqual([])
+  w.isModelDown = false
+  await ui.press({ key: 'execute' })
+  expect(w.posted.map(body => body.description)).toEqual([cleanReply(BUSINESS)])
+  expect((await ui.find({ type: 'Text', text: '✓ MR' }))?.text).toBe('✓ MR')
+  await ui.unmount()
+})
+
+test('a run saved with the former long labels shows the short ones, each MR a link', async ($, on) => {
+  const saved = { ...doneUntil(planned, 'mr:12'), mrUrl: 'https://gitlab.example.com/group/app/-/merge_requests/90' }
+  world(on, { [storeKey(ROOT)]: saved })
+  const ui = await open($)
+  expect(saved.steps.find(step => step.id === 'mr:12')?.label).toBe('Merger !12 dans hotfix/3.12.1 et supprimer sa branche')
+  expect(await ui.find({ type: 'Text', text: /supprimer sa branche/ })).toBeUndefined()
+  expect(await infoOf(ui, 'step-mr:12')).toBe('○ !12 Connexion')
+  expect((await ui.find({ type: 'Link', text: '!12 Connexion' }))?.props.href).toBe(MR12.webUrl)
+  expect(await infoOf(ui, 'step-changelog')).toBe('○ Changelog technique')
+  expect(await infoOf(ui, 'step-branch-mr')).toBe('○ MR hotfix/3.12.1 → main')
+  expect((await ui.find({ type: 'Link', text: 'MR hotfix/3.12.1 → main' }))?.props.href).toBe(saved.mrUrl)
+  expect(await infoOf(ui, 'step-tag')).toBe('○ Tag 3.12.1')
+  expect(await infoOf(ui, 'step-merge-develop')).toBe('○ Merge dans develop')
+  expect(await infoOf(ui, 'step-delete-branch')).toBe('○ Suppression de hotfix/3.12.1')
   await ui.unmount()
 })
 
@@ -381,9 +499,9 @@ test('a saved run reopens on its failed step with Reprendre', async ($, on) => {
   const failed = setStep(setStep(planned, 'check', 'done'), 'branch', 'failed', 'push refusé')
   world(on, { [storeKey(ROOT)]: failed })
   const ui = await open($)
-  expect((await ui.find({ type: 'Text', text: /^Créer hotfix/ }))?.text).toBe('Créer hotfix/3.12.1 depuis main · en échec')
-  expect((await ui.find({ type: 'Text', text: /^Créer hotfix/ }))?.props).toMatchObject({ color: 'error', weight: 'semibold' })
-  expect((await ui.find({ type: 'Text', text: /^Vérifier/ }))?.props.color).toBe('success')
+  expect(await infoOf(ui, 'step-branch')).toBe('✗ Branche hotfix/3.12.1')
+  expect((await ui.find({ type: 'Text', text: /Branche/ }))?.props).toMatchObject({ color: 'error', weight: 'semibold' })
+  expect((await ui.find({ type: 'Text', text: /Vérifications/ }))?.props.color).toBe('success')
   expect((await ui.find({ type: 'Text', text: 'push refusé' }))?.text).toBe('push refusé')
   expect((await ui.find({ type: 'Button', key: 'execute' }))?.props.label).toBe('Reprendre')
   await ui.unmount()
@@ -646,7 +764,7 @@ test('two quick presses on Exécuter run the step once', async ($, on) => {
   const ui = await open($)
   await Promise.all([ui.press({ key: 'execute' }), ui.press({ key: 'execute' })])
   expect(w.lines.filter(line => line === BRANCH_FETCH)).toHaveLength(1)
-  expect((await ui.find({ type: 'Text', text: /^Vérifier/ }))?.text).toBe('Vérifier main, develop, le tag et les droits · ✓')
+  expect(await infoOf(ui, 'step-check')).toBe('✓ Vérifications')
   await ui.unmount()
 })
 
@@ -666,7 +784,7 @@ test('the jira step tries the detection again: a connector connected since moves
   })
   const ui = await open($)
   await ui.press({ key: 'execute' })
-  expect((await ui.find({ type: 'Text', text: /^Passer les tickets/ }))?.text).toBe('Passer les tickets à Terminé · en échec')
+  expect(await infoOf(ui, 'step-jira')).toBe('✗ Tickets → Terminé')
   w.tools = [{ name: 'mcp__atlassian-example__getJiraIssue' } as ToolInfo]
   await ui.press({ key: 'execute' })
   expect((await ui.find({ type: 'Text', text: 'Terminé' }))?.text).toBe('Terminé')

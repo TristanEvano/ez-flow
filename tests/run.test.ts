@@ -4,7 +4,7 @@ import type { EngineInterface, McpToolResult, ModelCompleteRequest, ModelComplet
 import type { Config } from '../hooks/config'
 import { readConfig } from '../hooks/config'
 import type { Mr } from '../hooks/mrs'
-import { askConflictFix, loadRun, readTemplate, runStep, saveRun, writeChangelog } from '../hooks/run'
+import { askConflictFix, loadRun, mrTitle, readTemplate, runStep, saveRun, writeChangelog } from '../hooks/run'
 import type { Run } from '../hooks/steps'
 import { nextStep, planRun, setStep, storeKey } from '../hooks/steps'
 
@@ -144,6 +144,7 @@ function world(conflictOn: string[] = []) {
     const body = stdin === undefined ? null : (JSON.parse(stdin) as Record<string, unknown>)
     if (body !== null) s.stdins.push({ line, body })
     if (line === 'repo view -F json') return ran('{"id":7}')
+    if (line === 'api user') return ran('{"id":5}')
     const iid = /^api projects\/7\/merge_requests\/(\d+)$/.exec(line)?.[1]
     if (iid !== undefined) return ran(JSON.stringify(s.read[iid] ?? { state: 'opened', target_branch: 'main' }))
     const approving = /^api projects\/7\/merge_requests\/(\d+)\/approvals$/.exec(line)?.[1]
@@ -280,8 +281,9 @@ test('a whole hotfix with one MR', async () => {
   expect(s.stdins.find(one => one.line.startsWith('api -X POST'))?.body).toEqual({
     source_branch: 'hotfix/3.12.1',
     target_branch: 'main',
-    title: 'hotfix/3.12.1',
+    title: '🔥 Hotfix/3.12.1',
     description: '## 3.12.1\n- PROJ-12',
+    assignee_ids: [5],
   })
   expect(s.store.get(storeKey(ROOT))).toEqual(run)
   expect(run.worktree).toBe(null)
@@ -301,8 +303,9 @@ test('a release to preprod', async () => {
   expect(s.stdins.find(one => one.line.startsWith('api -X POST'))?.body).toEqual({
     source_branch: 'feature/deploy-preprod',
     target_branch: 'develop',
-    title: 'Draft: Deploy feature/deploy-preprod',
+    title: 'Draft: 👷 Deploy feature/deploy-preprod',
     description: '',
+    assignee_ids: [5],
   })
   expect(s.mrs[0]?.description).toBe('\n\n## 3.13.0-rc0\n\n## 3.12.1\n- PROJ-12')
   expect(inOrder(s.lines, [
@@ -777,4 +780,10 @@ test('an MR not yet moved that aims at another branch than the path targets stop
   const run = await runStep(engine, ROOT, withSeen(), cfg)
   expect(nextStep(run)).toMatchObject({ state: 'failed', detail: "!12 vise develop au lieu de main : rétablissez sa cible puis relancez l'étape" })
   expect(s.lines.some(line => line.includes('-X PUT'))).toBe(false)
+})
+
+test('mrTitle follows the repository style for each path', () => {
+  expect(mrTitle({ kind: 'hotfix', branch: 'hotfix/3.12.3' })).toBe('🔥 Hotfix/3.12.3')
+  expect(mrTitle({ kind: 'release', branch: 'release/3.13.0' })).toBe('🚀 Release/3.13.0')
+  expect(mrTitle({ kind: 'preprod', branch: 'feature/deploy-preprod' })).toBe('👷 Deploy feature/deploy-preprod')
 })

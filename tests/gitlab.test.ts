@@ -143,11 +143,14 @@ test('candidates reads 6 MRs at a time at most', async () => {
 })
 
 test('createMr passes the description on stdin, never in argv', async () => {
-  const { engine, calls } = world([['application/json', json({ iid: 42, web_url: 'https://gitlab.example.com/m/42' })]])
+  const { engine, calls } = world([
+    ['api user', json({ id: 5 })],
+    ['application/json', json({ iid: 42, web_url: 'https://gitlab.example.com/m/42' })],
+  ])
   const description = '## Changelog\n- [#PROJ-1] Connexion'
   const mr = { source: 'hotfix/3.12.1', target: 'main', title: 'Hotfix 3.12.1', description, draft: true }
   expect(await createMr(engine, ROOT, 7, mr)).toEqual({ iid: 42, webUrl: 'https://gitlab.example.com/m/42' })
-  const call = calls[0]
+  const call = calls.find(one => one.line.includes('-X POST'))
   expect(call?.argv.some(arg => arg.includes('Changelog'))).toBe(false)
   expect(call?.argv.slice(0, 5)).toEqual(['glab', 'api', '-X', 'POST', 'projects/7/merge_requests'])
   expect(call?.argv.slice(5, 7)).toEqual(['--input', '-'])
@@ -156,7 +159,18 @@ test('createMr passes the description on stdin, never in argv', async () => {
     target_branch: 'main',
     title: 'Draft: Hotfix 3.12.1',
     description,
+    assignee_ids: [5],
   })
+})
+
+test('createMr without a readable user creates the MR unassigned', async () => {
+  const { engine, calls } = world([
+    ['api user', ran('', 1, 'HTTP 401')],
+    ['application/json', json({ iid: 42, web_url: 'https://gitlab.example.com/m/42' })],
+  ])
+  const mr = { source: 'hotfix/3.12.1', target: 'main', title: 't', description: '', draft: false }
+  expect(await createMr(engine, ROOT, 7, mr)).toEqual({ iid: 42, webUrl: 'https://gitlab.example.com/m/42' })
+  expect(JSON.parse(calls.find(one => one.line.includes('-X POST'))?.stdin ?? '{}')).toEqual({ source_branch: 'hotfix/3.12.1', target_branch: 'main', title: 't', description: '' })
 })
 
 test('createMr refused gives the error', async () => {

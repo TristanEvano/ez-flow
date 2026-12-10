@@ -174,6 +174,14 @@ export async function findMr(
   return { iid: first.iid, webUrl: text(first.web_url), description: text(first.description) }
 }
 
+// The signed-in user's id, null when glab cannot read it.
+async function myId($: EngineInterface, root: string): Promise<number | null> {
+  const run = await glab($, root, ['api', 'user'])
+  const id = run.ok ? object(run.out)?.id : null
+  return typeof id === 'number' ? id : null
+}
+
+// Assigned to the signed-in user, when glab can read who it is.
 export async function createMr(
   $: EngineInterface,
   root: string,
@@ -181,7 +189,9 @@ export async function createMr(
   mr: { source: string; target: string; title: string; description: string; draft: boolean },
 ): Promise<{ iid: number; webUrl: string } | { error: string }> {
   const title = mr.draft && !/^draft:/i.test(mr.title) ? `Draft: ${mr.title}` : mr.title
-  const body = { source_branch: mr.source, target_branch: mr.target, title, description: mr.description }
+  const me = await myId($, root)
+  const assignee = me === null ? {} : { assignee_ids: [me] }
+  const body = { source_branch: mr.source, target_branch: mr.target, title, description: mr.description, ...assignee }
   const run = await send($, root, 'POST', `projects/${project}/merge_requests`, body)
   const created = run.ok ? object(run.out) : null
   if (created === null || typeof created.iid !== 'number') return { error: errorLine(run.err) || 'GitLab : MR non créée' }

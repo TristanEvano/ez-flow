@@ -292,13 +292,21 @@ async function preprodBranch($: EngineInterface, ctx: Ctx): Promise<Ended> {
   return withWorktree({ ...mr, patch: { tagAt: await head($, wt) } }, wt)
 }
 
+const TITLE_EMOJI: Record<Run['kind'], string> = { hotfix: '🔥', release: '🚀', preprod: '👷' }
+
+// The repository's style: 🔥 Hotfix/3.12.3, 🚀 Release/3.13.0, 👷 Deploy <preprod branch>.
+export function mrTitle(run: Pick<Run, 'kind' | 'branch'>): string {
+  const name = run.kind === 'preprod' ? `Deploy ${run.branch}` : `${run.branch.charAt(0).toUpperCase()}${run.branch.slice(1)}`
+  return `${TITLE_EMOJI[run.kind]} ${name}`
+}
+
 // The preprod branch's MR towards develop, opened as a draft when there is none.
 async function preprodMrOf($: EngineInterface, ctx: Ctx): Promise<Ended> {
   const { root, run, config } = ctx
   const project = await projectId($, root)
   if (project === null) return failed(NO_PROJECT)
   if ((await findMr($, root, project, run.branch, config.developBranch)) !== null) return DONE
-  const mr = { source: run.branch, target: config.developBranch, title: `Deploy ${run.branch}`, description: '', draft: true }
+  const mr = { source: run.branch, target: config.developBranch, title: mrTitle(run), description: '', draft: true }
   const created = await createMr($, root, project, mr)
   return 'error' in created ? failed(created.error) : DONE
 }
@@ -398,7 +406,7 @@ async function branchMr($: EngineInterface, ctx: Ctx): Promise<Ended> {
   if (project === null) return failed(NO_PROJECT)
   const found = await findMr($, root, project, run.branch, config.mainBranch)
   if (found !== null) return { ...DONE, patch: { mrUrl: found.webUrl } }
-  const mr = { source: run.branch, target: config.mainBranch, title: run.branch, description: run.technical ?? '', draft: false }
+  const mr = { source: run.branch, target: config.mainBranch, title: mrTitle(run), description: run.technical ?? '', draft: false }
   const created = await createMr($, root, project, mr)
   return 'error' in created ? failed(created.error) : { ...DONE, patch: { mrUrl: created.webUrl } }
 }

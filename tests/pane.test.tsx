@@ -856,3 +856,27 @@ test('/ez-flow brings its pane forward from behind another tab, and only opens i
   expect(closed).toEqual(['ez-flow'])
   expect(w.opened).toEqual(['ez-flow', 'ez-flow'])
 })
+
+test('the tickets move on their own once the branch is deleted', async ($, on) => {
+  const withJira = readConfig({ atlassianServer: 'atlassian-example', jiraSite: 'example.atlassian.net' })
+  const jiraRun = planRun('hotfix', '3.12.1', [MR12], withJira, null, 1)
+  const todo = new Set(['delete-branch', 'jira'])
+  const left = { ...jiraRun, steps: jiraRun.steps.map(step => ({ ...step, state: todo.has(step.id) ? ('todo' as const) : ('done' as const) })) }
+  const w = world(on, { [storeKey(ROOT)]: left })
+  w.tools = [{ name: 'mcp__atlassian-example__getJiraIssue' } as ToolInfo]
+  let status = 'En cours'
+  on('mcp.call', (_, e) => {
+    const body = (value: unknown) => ({ value: { content: [{ type: 'text' as const, text: JSON.stringify(value) }], isError: false } })
+    if (e.tool === 'getAccessibleAtlassianResources') return body([{ url: 'https://example.atlassian.net' }])
+    if (e.tool === 'getJiraIssue') return body({ fields: { status: { name: status, statusCategory: { key: status === 'Fermé 🏁' ? 'done' : 'indeterminate' } } } })
+    if (e.tool === 'executeRead') return body({ data: { transitions: [{ id: '61', name: 'Fermer', to: { name: 'Fermé 🏁', statusCategory: { key: 'done' } } }] } })
+    status = 'Fermé 🏁'
+    return body({ success: true })
+  })
+  const ui = await open($)
+  expect(await labelOf(ui, 'execute')).toBe('Supprimer la branche')
+  await ui.press({ key: 'execute' })
+  expect((w.store.get(storeKey(ROOT)) as Run).moved).toEqual([{ key: 'PROJ-12', from: 'En cours', to: 'Fermé 🏁' }])
+  expect((await ui.find({ type: 'Text', text: /^PROJ-12/ }))?.text).toBe('PROJ-12 : En cours → Fermé 🏁')
+  await ui.unmount()
+})

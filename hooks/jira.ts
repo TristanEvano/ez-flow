@@ -108,6 +108,18 @@ function matchTransition(list: Transition[], step: string): Transition | undefin
   return list.find(one => sameStatus(one.to, step)) ?? list.find(one => sameStatus(one.name, step))
 }
 
+// Names a workflow gives its closed state: one asked for, absent from the workflow, falls back on another of them.
+const CLOSED_NAMES = ['termine', 'ferme', 'clos', 'cloture', 'done', 'closed', 'livre']
+
+const isClosedName = (name: string): boolean => CLOSED_NAMES.some(word => sameStatus(name, word))
+
+// The state asked for, else, for a closed one, the workflow's own closed state.
+function matchStep(list: Transition[], step: string): Transition | undefined {
+  const asked = matchTransition(list, step)
+  if (asked !== undefined || !isClosedName(step)) return asked
+  return list.find(one => one.toCategory === 'done' && isClosedName(one.to))
+}
+
 function noTransition(step: string, list: Transition[]): string {
   const offered = [...new Set(list.map(one => one.to || one.name).filter(one => one !== ''))]
   const label = `Pas de transition vers ${step}`
@@ -118,7 +130,7 @@ function noTransition(step: string, list: Transition[]): string {
 async function moveDone($: JiraEngine, config: Config, key: string, from: string, last: string): Promise<Move> {
   const { list, error } = await transitionsOf($, config, key)
   if (error !== null) return { from, to: null, error }
-  const chosen = matchTransition(list, last)
+  const chosen = matchStep(list, last)
   if (chosen?.toCategory !== 'done') return { from, to: null, error: null }
   const moved = await atlassian($, config, 'transitionJiraIssue', { issueIdOrKey: key, transitionId: chosen.id })
   return { from, to: moved.error === null ? chosen.to || last : null, error: moved.error }
@@ -147,7 +159,7 @@ async function followSteps($: JiraEngine, config: Config, key: string, from: str
 
 async function takeStep($: JiraEngine, config: Config, key: string, step: string): Promise<{ to: string; error: string | null }> {
   const { list, error } = await transitionsOf($, config, key)
-  const chosen = matchTransition(list, step)
+  const chosen = matchStep(list, step)
   if (chosen === undefined) return { to: '', error: error ?? noTransition(step, list) }
   const moved = await atlassian($, config, 'transitionJiraIssue', { issueIdOrKey: key, transitionId: chosen.id })
   return { to: chosen.to || step, error: moved.error }

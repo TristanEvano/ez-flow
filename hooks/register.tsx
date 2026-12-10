@@ -345,6 +345,16 @@ async function executeMrGroup($: EngineInterface): Promise<void> {
   while (isGoing) isGoing = await executeMrStep($)
 }
 
+// The step pressed, then the tickets on their own once the step before them is done.
+async function executeThenTickets($: EngineInterface): Promise<void> {
+  const before = await read($, current)
+  const pressed = before === null ? null : nextStep(before)
+  await execute($)
+  const run = await read($, current)
+  const isDone = run?.steps.find(one => one.id === pressed?.id)?.state === 'done'
+  if (pressed?.id !== 'jira' && isDone && run !== null && nextStep(run)?.id === 'jira') await execute($)
+}
+
 async function fixConflict($: EngineInterface): Promise<void> {
   const run = await read($, current)
   if (run !== null) await askConflictFix($, run, config)
@@ -574,7 +584,7 @@ function executeLabel(v: View, run: Run, step: Step): string {
 }
 
 function drawActions($: EngineInterface, v: View, run: Run, step: Step): RenderElement {
-  const work = groupOf(step) === 'MR' ? () => executeMrGroup($) : () => execute($)
+  const work = groupOf(step) === 'MR' ? () => executeMrGroup($) : () => executeThenTickets($)
   return (
     <v.els.Box flexDirection="row" gap={1} marginTop={1}>
       {button(v, 'execute', executeLabel(v, run, step), act($, work))}

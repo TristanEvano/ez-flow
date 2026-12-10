@@ -16,6 +16,9 @@ const STATES: Record<string, State> = {
   'A recetter': { name: 'A recetter', category: 'indeterminate' },
   Terminé: { name: 'Terminé', category: 'done' },
   Abandonné: { name: 'Abandonné', category: 'done' },
+  'A DÉPLOYER': { name: 'A DÉPLOYER', category: 'indeterminate' },
+  'Résolu ✅': { name: 'Résolu ✅', category: 'done' },
+  'Fermé 🏁': { name: 'Fermé 🏁', category: 'done' },
 }
 
 // From each state, the transitions offered: [id, target state].
@@ -25,6 +28,9 @@ const WORKFLOW: Record<string, [string, string][]> = {
   'A recetter': [['31', 'Terminé']],
   Terminé: [['41', 'En cours'], ['21', 'A recetter']],
   Abandonné: [['41', 'En cours'], ['21', 'A recetter'], ['31', 'Terminé']],
+  // A workflow without Terminé: its closed state is Fermé.
+  'A DÉPLOYER': [['51', 'Résolu ✅'], ['61', 'Fermé 🏁'], ['41', 'En cours']],
+  'Résolu ✅': [['61', 'Fermé 🏁'], ['41', 'En cours']],
 }
 
 const reply = (value: unknown, isError = false): McpToolResult => ({
@@ -212,4 +218,17 @@ test('detectJira leaves the config unchanged without a Jira connector', async ()
   }
   const empty = readConfig({})
   expect(await detectJira(engine, empty)).toEqual(empty)
+})
+
+test('moveTicket: Terminé absent from the workflow falls back on its closed state, never on another done one', async () => {
+  const { engine, calls } = world({ 'PROJ-12': 'A DÉPLOYER', 'PROJ-13': 'Résolu ✅' })
+  expect(await moveTicket(engine, cfg, 'PROJ-12', ['Terminé'])).toEqual({ from: 'A DÉPLOYER', to: 'Fermé 🏁', error: null })
+  expect(await moveTicket(engine, cfg, 'PROJ-13', ['Terminé'])).toEqual({ from: 'Résolu ✅', to: 'Fermé 🏁', error: null })
+  expect(moves(calls)).toEqual(['61', '61'])
+})
+
+test('moveTicket: a state that is not a closed one has no fallback', async () => {
+  const { engine, calls } = world({ 'PROJ-12': 'A DÉPLOYER' })
+  expect((await moveTicket(engine, cfg, 'PROJ-12', ['A recetter'])).error).toBe('Pas de transition vers A recetter (proposés : Résolu ✅, Fermé 🏁, En cours)')
+  expect(moves(calls)).toEqual([])
 })

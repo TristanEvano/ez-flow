@@ -46,7 +46,7 @@ claude plugin install ez-flow@claude-mods --scope user
 | Modèle de description des MR | vide | chemin du modèle dans le dépôt ; vide : celui de `.gitlab/merge_request_templates/` s'il existe |
 | Serveur MCP Atlassian | vide | nom du connecteur ; vide : le premier connecteur connecté qui expose Jira |
 | Site Jira | vide | hôte Jira Cloud ; vide : le premier site du connecteur |
-| État Jira après production | `Terminé` | état, ou suite d'états séparés par `>`, des tickets livrés en production |
+| État Jira après production | `Terminé` | état, ou suite d'états séparés par `>`, des tickets livrés en production ; absent du workflow, l'état fermé de celui-ci (Fermé, Clos…) le remplace |
 | État Jira après preprod | `A recetter` | même chose pour la preprod |
 
 Les états Jira sont des noms de statut. Un ticket n'est jamais reculé : un ticket déjà terminé reste tel quel.

@@ -353,22 +353,23 @@ async function liveMr($: EngineInterface, ctx: Ctx, mr: Mr): Promise<{ isMerged:
   const approved = await isApproved($, ctx, base, live.target_branch)
   if (typeof approved === 'string') return { end: failed(approved) }
   const isSame = mr.sha === undefined || sha === mr.sha
-  const isDraft = live.draft === true || live.work_in_progress === true
-  if (live.state === 'opened' && !isDraft && approved && isSame) return { isMerged: false }
+  const isPreprod = ctx.run.kind === 'preprod'
+  const isDraft = !isPreprod && (live.draft === true || live.work_in_progress === true)
+  if (live.state === 'opened' && !isDraft && (approved || isPreprod) && isSame) return { isMerged: false }
   return { end: isSame ? failed(changedText(mr)) : changedMr(ctx.run, mr, sha) }
 }
 
 // Not yet moved onto the run's branch, the MR must still aim at one of the path's targets.
 function wrongTarget(ctx: Ctx, mr: Mr, target: unknown): string | null {
   const targets = targetsOf(ctx.run.kind, ctx.config)
-  if (target === ctx.run.branch || targets.includes(String(target))) return null
+  if (targets === null || target === ctx.run.branch || targets.includes(String(target))) return null
   return `!${mr.iid} vise ${String(target)} au lieu de ${targets.join(' ou ')} : rétablissez sa cible puis relancez l'étape`
 }
 
 // Approval checked before the MR is moved onto the run's branch only: GitLab may judge it again by the new target's rules.
 // A string: GitLab's error.
 async function isApproved($: EngineInterface, ctx: Ctx, base: string, target: unknown): Promise<boolean | string> {
-  if (target === ctx.run.branch) return true
+  if (target === ctx.run.branch || ctx.run.kind === 'preprod') return true
   const approvals = await glab($, ctx.root, ['api', `${base}/approvals`])
   if (!approvals.ok) return `GitLab : ${errorLine(approvals.err) || 'échec'}`
   return jsonObject(approvals.out).approved === true

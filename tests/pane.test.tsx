@@ -61,6 +61,8 @@ const GITLAB: Record<string, unknown> = {
   'repo view -F json': { id: 42 },
   'api projects/42/merge_requests?state=opened&target_branch=main&per_page=100&page=1': [{ iid: 12, draft: false }],
   'api projects/42/merge_requests?state=opened&target_branch=develop&per_page=100&page=1': [{ iid: 13, draft: false }],
+  // A preprod lists every open MR, whatever its target.
+  'api projects/42/merge_requests?state=opened&per_page=100&page=1': [{ iid: 12, draft: false }, { iid: 13, draft: false }],
   'api projects/42/merge_requests/12': rawMr(12, 'feature/PROJ-12-login', 'main', 'Connexion', 'alice'),
   'api projects/42/merge_requests/13': rawMr(13, 'feature/PROJ-13-export', 'develop', 'Export', 'bob'),
   'api projects/42/merge_requests/12/approvals': { approved: true },

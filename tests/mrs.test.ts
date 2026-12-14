@@ -47,6 +47,11 @@ test('candidates', () => {
   expect(isCandidate({ ...ok, state: 'merged' }, true, readConfig({}), 'release')).toBe(false)
   expect(isCandidate({ ...ok, detailed_merge_status: 'conflict' }, true, readConfig({}), 'release')).toBe(false)
   expect(isCandidate({ ...ok, draft: true }, true, readConfig({}), 'release')).toBe(false)
+  expect(isCandidate({ ...ok, draft: true }, true, readConfig({}), 'preprod')).toBe(true)
+  // A preprod asks nothing of an open MR: neither approval nor merge status.
+  expect(isCandidate({ ...ok, draft: true, detailed_merge_status: 'draft_status' }, false, readConfig({}), 'preprod')).toBe(true)
+  expect(isCandidate({ ...ok, detailed_merge_status: 'conflict' }, false, readConfig({}), 'preprod')).toBe(true)
+  expect(isCandidate({ ...ok, state: 'closed' }, true, readConfig({}), 'preprod')).toBe(false)
   expect(isCandidate({ ...ok, target_branch: 'feature/x' }, true, readConfig({}), 'release')).toBe(false)
 })
 
@@ -57,6 +62,9 @@ test('a hotfix carries only MRs towards main, a release those towards main or de
   expect(isCandidate({ ...ok, target_branch: 'develop' }, true, config, 'hotfix')).toBe(false)
   expect(isCandidate({ ...ok, target_branch: 'develop' }, true, config, 'release')).toBe(true)
   expect(isCandidate({ ...ok, target_branch: 'develop' }, true, config, 'preprod')).toBe(true)
+  // A preprod carries work still under way, whatever its target.
+  expect(isCandidate({ ...ok, target_branch: 'feature/refonte' }, true, config, 'preprod')).toBe(true)
+  expect(isCandidate({ ...ok, target_branch: 'feature/refonte' }, true, config, 'release')).toBe(false)
 })
 
 test('an MR whose source is a gitflow branch is never a candidate', () => {
@@ -67,6 +75,17 @@ test('an MR whose source is a gitflow branch is never a candidate', () => {
   }
   expect(isCandidate({ ...ok, source_branch: 'feature/deploy-preprod-2' }, true, config, 'release')).toBe(true)
   expect(isCandidate({ ...ok, source_branch: 'hotfix/3.12.1' }, true, config, 'release')).toBe(true)
+})
+
+test('a preprod leaves out only main, develop and the preprod branches as sources', () => {
+  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'develop', source_branch: 'feature/x' }
+  const config = readConfig({ preprods: 'feature/deploy-preprod=Preprod 1', hotfixPrefix: 'hf-', releasePrefix: 'rel/' })
+  for (const source of ['develop', 'main', 'feature/deploy-preprod']) {
+    expect(isCandidate({ ...ok, source_branch: source }, true, config, 'preprod')).toBe(false)
+  }
+  for (const source of ['hf-3.12.1', 'rel/3.13.0', 'feature/refonte']) {
+    expect(isCandidate({ ...ok, source_branch: source }, true, config, 'preprod')).toBe(true)
+  }
 })
 
 test('filter', () => {

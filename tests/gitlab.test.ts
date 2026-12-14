@@ -70,6 +70,17 @@ test('candidates of a hotfix lists only the MRs towards main', async () => {
   expect(calls.some(call => call.line.includes('target_branch=develop'))).toBe(false)
 })
 
+test('candidates of a preprod lists the open MRs whatever their target', async () => {
+  const { engine, calls } = world([
+    ['merge_requests?state=opened&per_page=100&page=1', json([{ ...raw(1, 'mergeable'), target_branch: 'feature/refonte' }])],
+    ['merge_requests/1', json({ ...raw(1, 'mergeable'), target_branch: 'feature/refonte', sha: 'abc1234' })],
+    ['merge_requests/1/approvals', json({ approved: true })],
+  ])
+  const found = await candidates(engine, ROOT, 7, cfg, 'preprod')
+  expect(found.mrs.map(mr => [mr.iid, mr.targetBranch])).toEqual([[1, 'feature/refonte']])
+  expect(calls.some(call => call.line.includes('target_branch='))).toBe(false)
+})
+
 test('candidates leaves out an MR from a gitflow branch', async () => {
   const { engine } = world([
     ['target_branch=main&per_page=100&page=1', json([raw(1, 'mergeable'), raw(2, 'mergeable')])],

@@ -66,7 +66,9 @@ export function ticketOf(mr: Pick<Mr, 'sourceBranch' | 'title' | 'description'>)
 }
 
 // A hotfix carries only MRs towards main; a release, those towards main or develop.
-export function targetsOf(kind: Kind, config: Config): string[] {
+// The branches a path's MRs may aim at; null for any (a preprod carries work still under way, whatever its target).
+export function targetsOf(kind: Kind, config: Config): string[] | null {
+  if (kind === 'preprod') return null
   return kind === 'hotfix' ? [config.mainBranch] : [config.mainBranch, config.developBranch]
 }
 
@@ -82,8 +84,13 @@ export function isCandidate(
   config: Config,
   kind: Kind,
 ): boolean {
-  const isOpen = raw.state === 'opened' && !raw.draft && raw.detailed_merge_status === 'mergeable' && approved
-  return isOpen && targetsOf(kind, config).includes(raw.target_branch) && !isFlowBranch(raw.source_branch, config)
+  if (raw.state !== 'opened') return false
+  // A preprod deletes no branch and deploys work still under way: any source but main, develop and the preprod
+  // branches themselves (the one deployed would be merged into itself), drafts, unapproved MRs, any target or status.
+  if (kind === 'preprod') return ![config.mainBranch, config.developBranch, ...config.preprods.map(one => one.branch)].includes(raw.source_branch)
+  if (isFlowBranch(raw.source_branch, config)) return false
+  const targets = targetsOf(kind, config) ?? []
+  return !raw.draft && raw.detailed_merge_status === 'mergeable' && approved && targets.includes(raw.target_branch)
 }
 
 export function matchesFilter(mr: Mr, text: string): boolean {

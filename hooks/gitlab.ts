@@ -111,7 +111,7 @@ async function reread($: EngineInterface, root: string, project: number, listed:
   return found
 }
 
-// Open MRs towards the path's targets, approved and mergeable; error says what could not be read.
+// Open MRs towards the path's targets (any in preprod), approved and mergeable; error says what could not be read.
 export async function candidates(
   $: EngineInterface,
   root: string,
@@ -120,13 +120,15 @@ export async function candidates(
   kind: Kind,
 ): Promise<{ mrs: Mr[]; error: string | null }> {
   const listed: Json[] = []
-  for (const target of targetsOf(kind, config)) {
-    const path = `projects/${project}/merge_requests?state=opened&target_branch=${encodeURIComponent(target)}`
+  const targets = targetsOf(kind, config)
+  const filters = targets === null ? [''] : targets.map(target => `&target_branch=${encodeURIComponent(target)}`)
+  for (const filter of filters) {
+    const path = `projects/${project}/merge_requests?state=opened${filter}`
     const page = await list($, root, path)
     if (page.err !== null) return { mrs: [], error: glabSetup(page.err, config.gitlabHost) ?? `GitLab : ${errorLine(page.err)}` }
     listed.push(...page.items)
   }
-  const open = listed.filter(raw => raw.draft !== true && raw.work_in_progress !== true)
+  const open = kind === 'preprod' ? listed : listed.filter(raw => raw.draft !== true && raw.work_in_progress !== true)
   const found = await reread($, root, project, open, config, kind)
   const failures = found.filter(one => one.err !== null)
   const mrs = found.map(one => one.mr).filter((mr): mr is Mr => mr !== null)

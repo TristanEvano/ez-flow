@@ -861,3 +861,14 @@ test('mrTitle follows the repository style for each path', () => {
   expect(mrTitle({ kind: 'release', branch: 'release/3.13.0' })).toBe('🚀 Release/3.13.0')
   expect(mrTitle({ kind: 'preprod', branch: 'feature/deploy-preprod' })).toBe('👷 Deploy feature/deploy-preprod')
 })
+
+test('a preprod merges a draft, unapproved MR aimed at another branch', async () => {
+  const { engine, s } = world()
+  s.read['12'] = { state: 'opened', draft: true, target_branch: 'feature/refonte' }
+  s.approved['12'] = false
+  const preprod = cfg.preprods[0] ?? null
+  const start = planRun('preprod', '3.13.0-rc0', [{ ...MR12, targetBranch: 'feature/refonte' }], cfg, preprod, 0)
+  const run = await walk(engine, start, cfg)
+  expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
+  expect(s.lines).toContain('git push origin HEAD:refs/heads/feature/deploy-preprod')
+})

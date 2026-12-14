@@ -4,7 +4,7 @@ Mod Claude Code : un panneau qui mène un hotfix ou une release gitflow de bout 
 tickets Jira) d'un seul trait après « Lancer », avec une barre de progression ; il attend le pipeline de la MR avant
 de livrer et ne s'arrête que sur un conflit ou une erreur.
 
-![ez-flow (version précédente, une étape par bouton) : choix du hotfix, tag proposé, MR cochées, récapitulatif, étapes avec un conflit à confier à Claude, puis écran de fin, avec des données fictives](assets/ez-flow.gif)
+![ez-flow : formulaire (parcours, tag, MR cochées, résumé), parcours d'une traite avec sa barre de progression, conflit à confier à Claude, attente du pipeline, puis écran de fin avec le changelog métier, avec des données fictives](assets/ez-flow.gif)
 
 Trois parcours :
 

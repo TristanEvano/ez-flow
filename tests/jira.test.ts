@@ -277,3 +277,13 @@ test('shortestPath takes the fewest states, never through a done one but the las
   expect(shortestPath(edges, ['Fermé', 'Résolu'], 'En cours', 'A recetter')).toBeNull()
   expect(shortestPath(edges, [], 'Inconnu', 'A recetter')).toBeNull()
 })
+
+test('moveTicket never takes a state whose name only starts like the one asked for', async () => {
+  const { engine, calls } = world({ 'PROJ-12': 'MR validée' })
+  WORKFLOW['MR validée'] = [['22', 'à recetter UX 🎨'], ['21', 'A recetter🔍']]
+  STATES['à recetter UX 🎨'] = { name: 'à recetter UX 🎨', category: 'indeterminate' }
+  STATES['A recetter🔍'] = { name: 'A recetter🔍', category: 'indeterminate' }
+  expect((await moveTicket(engine, cfg, 'PROJ-12', ['A recetter'])).to).toBe('A recetter🔍')
+  expect(moves(calls)).toEqual(['21'])
+  WORKFLOW['MR validée'] = [['21', 'A recetter'], ['31', 'Terminé']]
+})

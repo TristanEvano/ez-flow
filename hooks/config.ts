@@ -139,7 +139,8 @@ export function sameStatus(name: string, wanted: string): boolean {
       .trim()
   const left = plain(name)
   const right = plain(wanted)
-  return right !== '' && (left === right || left.startsWith(`${right} `))
+  // Equal only: « A recetter » must not match « à recetter UX 🎨 ».
+  return right !== '' && left === right
 }
 
 export function isJiraOn(config: Config): boolean {

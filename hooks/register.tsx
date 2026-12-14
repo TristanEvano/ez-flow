@@ -785,9 +785,10 @@ function drawRun($: EngineInterface, v: View, run: Run): RenderElement {
 
 function endLines(run: Run): string[] {
   const branches = run.kind === 'preprod' ? run.branch : `${run.branch} → ${config.mainBranch}, ${config.developBranch}`
-  const moved = run.moved.filter(one => one.to !== null).map(one => `${one.key} : ${one.from} → ${one.to}`)
-  const unchanged = run.moved.filter(one => one.to === null).map(one => `${one.key} : ${one.from} (inchangé)`)
-  return [pathLabel(run.kind), `Tag : ${run.tag}`, `Branches : ${branches}`, ...moved, ...unchanged]
+  const moved = run.moved.filter(one => one.to !== null && one.error === undefined).map(one => `${one.key} : ${one.from} → ${one.to}`)
+  const unchanged = run.moved.filter(one => one.to === null && one.error === undefined).map(one => `${one.key} : ${one.from} (inchangé)`)
+  const left = run.moved.filter(one => one.error !== undefined).map(one => `${one.key} : ${one.to === null ? one.from : `${one.from} → ${one.to}`} — ${one.error}`)
+  return [pathLabel(run.kind), `Tag : ${run.tag}`, `Branches : ${branches}`, ...moved, ...unchanged, ...left]
 }
 
 function drawBusiness($: EngineInterface, v: View, run: Run): RenderElement {

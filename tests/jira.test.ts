@@ -3,7 +3,7 @@ import type { McpToolResult, ToolInfo } from 'claude-code'
 
 import { readConfig } from '../hooks/config'
 import type { DetectEngine } from '../hooks/jira'
-import { detectJira, moveTicket, moveTickets, ticketTitle } from '../hooks/jira'
+import { detectJira, moveTicket, moveTickets, shortestPath, ticketTitle } from '../hooks/jira'
 
 const cfg = readConfig({ atlassianServer: 'atlassian', jiraSite: 'example.atlassian.net' })
 
@@ -11,6 +11,7 @@ type State = { name: string; category: string }
 type Call = { server: string; tool: string; args: Record<string, unknown> }
 
 const STATES: Record<string, State> = {
+  Backlog: { name: 'Backlog', category: 'new' },
   'En cours': { name: 'En cours', category: 'indeterminate' },
   'MR validée': { name: 'MR validée', category: 'indeterminate' },
   'A recetter': { name: 'A recetter', category: 'indeterminate' },
@@ -23,6 +24,7 @@ const STATES: Record<string, State> = {
 
 // From each state, the transitions offered: [id, target state].
 const WORKFLOW: Record<string, [string, string][]> = {
+  Backlog: [['71', 'En cours']],
   'En cours': [['11', 'MR validée'], ['31', 'Terminé']],
   'MR validée': [['21', 'A recetter'], ['31', 'Terminé']],
   'A recetter': [['31', 'Terminé']],
@@ -31,6 +33,11 @@ const WORKFLOW: Record<string, [string, string][]> = {
   // A workflow without Terminé: its closed state is Fermé.
   'A DÉPLOYER': [['51', 'Résolu ✅'], ['61', 'Fermé 🏁'], ['41', 'En cours']],
   'Résolu ✅': [['61', 'Fermé 🏁'], ['41', 'En cours']],
+}
+
+// The project's past tickets, by key: the state changes each went through, oldest first.
+const HISTORY: Record<string, [string, string][]> = {
+  'PROJ-1': [['Backlog', 'En cours'], ['En cours', 'MR validée'], ['MR validée', 'A recetter']],
 }
 
 const reply = (value: unknown, isError = false): McpToolResult => ({
@@ -58,6 +65,10 @@ function world(tickets: Record<string, string>, broken: Record<string, McpToolRe
     const failure = broken[`${tool} ${key} ${String(args.transitionId)}`] ?? broken[`${tool} ${key}`]
     if (failure) return failure
     if (tool === 'getJiraIssue') return reply({ issues: { nodes: [{ fields: { summary: `Titre ${key}`, status: { name: state, statusCategory: { key: STATES[state]?.category } } } }] } })
+    const read = String(args.name ?? '')
+    if (read === 'listJiraStatuses') return reply({ data: { statuses: Object.values(STATES) } })
+    if (read === 'listJiraIssueChangelogs') return reply({ data: { values: (HISTORY[key] ?? []).map(([from, to]) => ({ items: [{ field: 'status', fromString: from, toString: to }] })) } })
+    if (tool === 'searchJiraIssuesUsingJql') return reply({ issues: { nodes: Object.keys(HISTORY).map(one => ({ key: one })) } })
     if (tool === 'executeRead') return reply(transitions(state))
     const target = (WORKFLOW[state] ?? []).find(([id]) => id === args.transitionId)?.[1] ?? state
     tickets[key] = target
@@ -231,4 +242,38 @@ test('moveTicket: a state that is not a closed one has no fallback', async () =>
   const { engine, calls } = world({ 'PROJ-12': 'A DÉPLOYER' })
   expect((await moveTicket(engine, cfg, 'PROJ-12', ['A recetter'])).error).toBe('Pas de transition vers A recetter (proposés : Résolu ✅, Fermé 🏁, En cours)')
   expect(moves(calls)).toEqual([])
+})
+
+test('moveTicket: no direct transition follows the path the project tickets already took', async () => {
+  const { engine, calls } = world({ 'PROJ-12': 'Backlog' })
+  expect(await moveTicket(engine, cfg, 'PROJ-12', ['A recetter'])).toEqual({ from: 'Backlog', to: 'A recetter', error: null })
+  expect(moves(calls)).toEqual(['71', '11', '21'])
+  const searched = calls.find(call => call.tool === 'searchJiraIssuesUsingJql')
+  expect(searched?.args.jql).toBe('project = "PROJ" AND status CHANGED TO "A recetter" ORDER BY updated DESC')
+})
+
+test('moveTickets learns the path once for all the tickets of a project', async () => {
+  const { engine, calls } = world({ 'PROJ-12': 'Backlog', 'PROJ-13': 'Backlog' })
+  const moved = await moveTickets(engine, cfg, ['PROJ-12', 'PROJ-13'], ['A recetter'])
+  expect(moved.map(one => one.to)).toEqual(['A recetter', 'A recetter'])
+  expect(calls.filter(call => call.tool === 'searchJiraIssuesUsingJql')).toHaveLength(1)
+})
+
+test('moveTicket: a learned path stopped halfway gives the state reached and the path', async () => {
+  const { engine } = world({ 'PROJ-12': 'Backlog' }, { 'transitionJiraIssue PROJ-12 11': reply('Transition refusée', true) })
+  expect(await moveTicket(engine, cfg, 'PROJ-12', ['A recetter'])).toEqual({ from: 'Backlog', to: 'En cours', error: 'Transition refusée' })
+})
+
+test('shortestPath takes the fewest states, never through a done one but the last', () => {
+  const edges = [
+    { from: 'En cours 🏃', to: 'En relecture' },
+    { from: 'En relecture', to: 'Résolu' },
+    { from: 'Résolu', to: 'A recetter🔍' },
+    { from: 'En cours', to: 'Résolu' },
+    { from: 'En cours', to: 'Fermé' },
+    { from: 'Fermé', to: 'A recetter' },
+  ]
+  expect(shortestPath(edges, ['Fermé'], 'En cours', 'A recetter')).toEqual(['Résolu', 'A recetter🔍'])
+  expect(shortestPath(edges, ['Fermé', 'Résolu'], 'En cours', 'A recetter')).toBeNull()
+  expect(shortestPath(edges, [], 'Inconnu', 'A recetter')).toBeNull()
 })

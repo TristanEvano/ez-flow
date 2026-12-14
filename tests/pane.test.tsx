@@ -1048,28 +1048,26 @@ test('two quick presses on Reprendre run the steps once', async ($, on) => {
   await ui.unmount()
 })
 
-test('the jira step tries the detection again: a connector connected since moves the ticket', async ($, on) => {
+test('a ticket the jira step cannot move ends the run all the same, told in a toast and on the end screen', async ($, on) => {
   const withJira = readConfig({ atlassianServer: 'atlassian-example', jiraSite: 'example.atlassian.net' })
   const jiraRun = planRun('hotfix', '3.12.1', [MR12], withJira, null, 1)
   const left = { ...jiraRun, steps: jiraRun.steps.map(step => ({ ...step, state: step.id === 'jira' ? ('todo' as const) : ('done' as const) })) }
   const w = world(on, { [storeKey(ROOT)]: left })
-  let status = 'En cours'
+  w.tools = [{ name: 'mcp__atlassian-example__getJiraIssue' } as ToolInfo]
   on('mcp.call', (_, e) => {
     const body = (value: unknown) => ({ value: { content: [{ type: 'text' as const, text: JSON.stringify(value) }], isError: false } })
     if (e.tool === 'getAccessibleAtlassianResources') return body([{ url: 'https://example.atlassian.net' }])
-    if (e.tool === 'getJiraIssue') return body({ fields: { status: { name: status, statusCategory: { key: status === 'Terminé' ? 'done' : 'indeterminate' } } } })
-    if (e.tool === 'executeRead') return body({ data: { transitions: [{ id: '31', name: 'Terminé', to: { name: 'Terminé', statusCategory: { key: 'done' } } }] } })
-    status = 'Terminé'
-    return body({ success: true })
+    if (e.tool === 'getJiraIssue') return body({ fields: { status: { name: 'En cours', statusCategory: { key: 'indeterminate' } } } })
+    if (e.tool === 'executeRead') return body({ data: { transitions: [{ id: '81', name: 'Bloquer', to: { name: 'Bloqué', statusCategory: { key: 'indeterminate' } } }] } })
+    return body({})
   })
   const ui = await open($)
   await ui.press({ key: 'resume' })
-  expect(await infoOf(ui, 'step-jira')).toBe('✗ Tickets → Terminé')
-  w.tools = [{ name: 'mcp__atlassian-example__getJiraIssue' } as ToolInfo]
-  await ui.press({ key: 'resume' })
-  expect((await ui.find({ type: 'Text', text: 'Terminé' }))?.text).toBe('Terminé')
-  expect((await ui.find({ type: 'Text', text: /^PROJ-12/ }))?.text).toBe('PROJ-12 : En cours → Terminé')
-  expect((w.store.get(storeKey(ROOT)) as Run).moved).toEqual([{ key: 'PROJ-12', from: 'En cours', to: 'Terminé' }])
+  const error = 'Pas de transition vers Terminé (proposés : Bloqué)'
+  expect(w.toasts).toContain(`Tickets → Terminé : PROJ-12 : ${error}`)
+  expect(await isEnded(ui)).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /^PROJ-12/ }))?.text).toBe(`PROJ-12 : En cours — ${error}`)
+  expect((w.store.get(storeKey(ROOT)) as Run).moved).toEqual([{ key: 'PROJ-12', from: 'En cours', to: null, error }])
   await ui.unmount()
 })
 

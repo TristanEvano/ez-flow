@@ -50,7 +50,10 @@ claude plugin install ez-flow@claude-mods --scope user
 | État Jira après production | `Terminé` | état, ou suite d'états séparés par `>`, des tickets livrés en production ; absent du workflow, l'état fermé de celui-ci (Fermé, Clos…) le remplace |
 | État Jira après preprod | `A recetter` | même chose pour la preprod |
 
-Les états Jira sont des noms de statut. Un ticket n'est jamais reculé : un ticket déjà terminé reste tel quel.
+Les états Jira sont des noms de statut. Un ticket n'est jamais reculé : un ticket déjà terminé reste tel quel. Sans
+transition directe vers un état, ez-flow suit le plus court chemin que les derniers tickets du projet arrivés à cet
+état ont pris (lu dans leur historique, sans passer par un état terminé). Un ticket qui ne peut pas être déplacé
+n'arrête pas le parcours : il est signalé dans une notification et sur l'écran de fin.
 
 ## Utilisation
 
@@ -106,7 +109,7 @@ En preprod : préparer la branche et sa MR vers `develop` ; merger chaque MR (la
 suppression) ; rédiger le changelog technique et l'ajouter à la description de la MR de preprod sous `## <tag>` ;
 poser le tag ; passer les tickets à l'état visé.
 
-À la fin : tag, lien de la MR, branches, tickets déplacés ou inchangés, et le **changelog métier** (à rédiger avec
+À la fin : tag, lien de la MR, branches, tickets déplacés, inchangés ou non déplacés (avec la raison), et le **changelog métier** (à rédiger avec
 Claude, puis **Copier**).
 
 ### Votre copie de travail n'est pas touchée

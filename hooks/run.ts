@@ -45,6 +45,7 @@ type Merge = { source: string; target: string; from: string }
 type Ended = { state: StepState; detail: string | null; patch?: Partial<Run> }
 
 const DONE: Ended = { state: 'done', detail: null }
+const TICKETS_MS = 20_000
 const NO_PROJECT = 'Projet GitLab introuvable'
 const TEMPLATES = '.gitlab/merge_request_templates/'
 const MERGED_PAUSES = 4
@@ -520,11 +521,13 @@ async function moveRunTickets($: EngineInterface, ctx: Ctx): Promise<Ended> {
   const keys = [...new Set(run.mrs.map(mr => mr.ticket))].filter((key): key is string => key !== null && !tried.has(key))
   const path = run.kind === 'preprod' ? config.preprodStatus : config.prodStatus
   const results = await moveTickets($, config, keys, path)
-  const moved = [...run.moved, ...results.filter(one => one.error === null).map(({ key, from, to }) => ({ key, from, to }))]
+  const moved = [...run.moved, ...results.map(({ key, from, to, error }) => (error === null ? { key, from, to } : { key, from, to, error }))]
   const errors = results.filter(one => one.error !== null).map(one => `${one.key} : ${one.error}`)
   const patch = run.kind === 'preprod' ? { moved, worktree: null } : { moved }
   if (run.kind === 'preprod' && run.worktree !== null) await removeWorktree($, ctx.root, run.worktree)
-  return { ...(errors.length === 0 ? DONE : failed(errors.join(' ; '))), patch }
+  // A ticket left behind does not hold the delivery back: the run ends, the user is told.
+  if (errors.length > 0) $.ui.toast(`Tickets → ${path.at(-1) ?? ''} : ${errors.join(' ; ')}`, { timeoutMs: TICKETS_MS })
+  return { state: 'done', detail: errors.length === 0 ? null : errors.join(' ; '), patch }
 }
 
 // What an abandoned prod run leaves for the user to tidy: its branch on origin, the MRs moved onto it or merged in it;

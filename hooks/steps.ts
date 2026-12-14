@@ -45,7 +45,7 @@ export type Run = {
   // Commit the tag goes on: the merge pushed to main, or the preprod branch's last push; absent from runs saved before it.
   tagAt?: string
   worktree: string | null
-  moved: Array<{ key: string; from: string; to: string | null }>
+  moved: Array<{ key: string; from: string; to: string | null; error?: string }>
   startedAt: number
 }
 

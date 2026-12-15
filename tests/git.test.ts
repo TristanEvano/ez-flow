@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
 
-import { broughtAlong, cleanWorktree, detachAt, dropWorktree, errorLine, fetchAll, fetchBranches, isMergeResolved, mergedAt, mergeInto, prepareWorktree, pushHead, pushTag, remoteHas, tagHead, tags } from '../hooks/git'
+import { broughtAlong, cleanWorktree, concludeMerge, detachAt, dropWorktree, errorLine, fetchAll, fetchBranches, mergedAt, mergeInto, prepareWorktree, pushHead, pushTag, remoteHas, tagHead, tags } from '../hooks/git'
 
 const ROOT = '/work/app'
 const WT = `${ROOT}/.git/ez-flow/3.12.1`
@@ -169,14 +169,13 @@ test('tagHead puts the tag after --end-of-options', async () => {
   expect(calls[0]?.line).toBe('git tag -a -m 3.12.1 --end-of-options 3.12.1')
 })
 
-test('isMergeResolved waits for MERGE_HEAD to go and every file to be merged', async () => {
-  expect(await isMergeResolved(world([['git rev-parse --verify --quiet MERGE_HEAD', ran('abc\n')]]).engine, WT)).toBe(false)
-  const unmerged = world([
-    ['git rev-parse --verify --quiet MERGE_HEAD', ran('', 1)],
-    ['git diff --name-only --diff-filter=U', ran('a.php\n')],
-  ])
-  expect(await isMergeResolved(unmerged.engine, WT)).toBe(false)
-  expect(await isMergeResolved(world([['git rev-parse --verify --quiet MERGE_HEAD', ran('', 1)]]).engine, WT)).toBe(true)
+test('concludeMerge commits the merge under way, nothing when it is already committed', async () => {
+  const underWay = world([['git rev-parse --verify --quiet MERGE_HEAD', ran('abc\n')]])
+  expect(await concludeMerge(underWay.engine, WT)).toEqual({ ok: true })
+  expect(underWay.calls.at(-1)).toMatchObject({ line: 'git commit -a --no-edit', cwd: WT })
+  const committed = world([['git rev-parse --verify --quiet MERGE_HEAD', ran('', 1)]])
+  expect(await concludeMerge(committed.engine, WT)).toEqual({ ok: true })
+  expect(committed.calls.some(call => call.line.startsWith('git commit'))).toBe(false)
 })
 
 test('detachAt, pushHead, pushTag and tags: no local branch named', async () => {

@@ -135,8 +135,9 @@ Deux changelogs, rédigés par Claude hors de la conversation :
 ### Conflits
 
 Un merge en conflit arrête l'étape et liste les fichiers. **🤖 Corriger le conflit avec Claude** lui demande, dans la
-conversation, de résoudre le conflit dans le worktree et de commiter le merge, sans rien pousser. **Reprendre** ne
-continue que si le merge a bien été commité. Si le push qui suit est refusé (`origin` a avancé), **Reprendre** relit
+conversation, de résoudre le conflit dans le worktree et d'indexer les fichiers, sans commiter ni pousser.
+**Reprendre** commite le merge et le pousse, une fois tous les conflits résolus. Comme les autres merges d'ez-flow, ce
+commit ne lance pas les hooks git du dépôt : c'est le pipeline qui contrôle le code. Si le push qui suit est refusé (`origin` a avancé), **Reprendre** relit
 la branche et refait le merge, conflit compris.
 
 ### Reprise

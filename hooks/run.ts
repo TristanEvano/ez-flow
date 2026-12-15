@@ -9,6 +9,7 @@ import { isJiraOn } from './config'
 import type { Done } from './git'
 import {
   cleanWorktree,
+  concludeMerge,
   detachAt,
   detachOn,
   dropWorktree,
@@ -18,7 +19,6 @@ import {
   firstLine,
   head,
   isIn,
-  isMergeResolved,
   isUpToDate,
   mergedAt,
   mergeInto,
@@ -28,6 +28,7 @@ import {
   remoteHas,
   removeWorktree,
   tagHead,
+  unmerged,
   tags,
 } from './git'
 import type { Pipeline } from './gitlab'
@@ -161,16 +162,17 @@ async function commitOf($: EngineInterface, wt: string, ref: string): Promise<st
 
 async function resume($: EngineInterface, ctx: Ctx, step: Step): Promise<Ended> {
   const wt = await worktreeOf($, ctx)
-  if (await isMergeResolved($, wt)) {
-    // No conflict left is not enough: an aborted merge leaves none either, and its push would mark the step done unmerged.
-    const merge = mergeOf(ctx.run, ctx.config, step.id)
-    if (merge !== null && !(await holdsMerge($, wt, merge))) {
-      return withWorktree({ state: 'failed', detail: `Le merge de ${merge.source} dans ${merge.target} n'a pas été commité : relancez l'étape` }, wt)
-    }
-    return withWorktree(await afterMerge($, ctx, step.id, wt), wt)
+  const files = await unmerged($, wt)
+  if (files.length > 0) return withWorktree({ state: 'conflict', detail: files.join(', ') }, wt)
+  // No conflict left is not enough: an aborted merge leaves none either, and its push would mark the step done unmerged.
+  const merge = mergeOf(ctx.run, ctx.config, step.id)
+  if (merge !== null && !(await holdsMerge($, wt, merge))) {
+    return withWorktree(failed(`Le merge de ${merge.source} dans ${merge.target} n'est plus dans le worktree : relancez l'étape`), wt)
   }
-  const files = ((await git($, wt, ['diff', '--name-only', '--diff-filter=U'])) ?? '').trim().split('\n')
-  return withWorktree({ state: 'conflict', detail: files.filter(file => file !== '').join(', ') || step.detail }, wt)
+  const concluded = await concludeMerge($, wt)
+  // Still a conflict, not a failure: a failed step starts its merge over and loses the resolution.
+  if (!concluded.ok) return withWorktree({ ...ended(concluded), state: 'conflict' }, wt)
+  return withWorktree(await afterMerge($, ctx, step.id, wt), wt)
 }
 
 // What follows a step's merge: push, then label (preprod) or branch deletion (prod).
@@ -634,7 +636,7 @@ export async function askConflictFix($: EngineInterface, run: Run, config: Confi
   const text = [
     `ez-flow : le merge de ${merge.source} dans ${merge.target} est en conflit dans le worktree ${wt}.`,
     `Fichiers en conflit : ${step.detail ?? ''}.`,
-    `Résous les conflits dans ce worktree uniquement, puis termine le merge avec \`git -C ${wt} commit --no-edit\`. Ne pousse rien.`,
+    `Résous les conflits dans ce worktree uniquement, puis indexe-les avec \`git -C ${wt} add\`. Ne commite pas et ne pousse rien : ez-flow s'en charge au clic sur Reprendre.`,
     'Rends compte ensuite : les fichiers touchés et, pour chacun, le choix fait et pourquoi.',
   ].join('\n')
   await $.prompt.submit({ text })

@@ -200,13 +200,15 @@ export async function mergeInto($: EngineInterface, wt: string, source: string, 
   return conflict.length > 0 ? { ok: false, conflict } : done(merged)
 }
 
-async function unmerged($: EngineInterface, wt: string): Promise<string[]> {
+export async function unmerged($: EngineInterface, wt: string): Promise<string[]> {
   return lines((await git($, wt, ['diff', '--name-only', '--diff-filter=U'])).stdout)
 }
 
-export async function isMergeResolved($: EngineInterface, wt: string): Promise<boolean> {
+// The merge under way committed, once its conflicts are settled; nothing to do when it already is. Committed here and not
+// by Claude: the repository's pre-commit hook fails in this worktree, or checks the main checkout's files instead.
+export async function concludeMerge($: EngineInterface, wt: string): Promise<Done> {
   const mergeHead = await git($, wt, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])
-  return mergeHead.exitCode !== 0 && (await unmerged($, wt)).length === 0
+  return mergeHead.exitCode === 0 ? done(await git($, wt, ['commit', '-a', '--no-edit'], LONG)) : { ok: true }
 }
 
 // HEAD pushed onto origin/<branch> by an explicit refspec; refused as origin moved on, Reprendre fetches it again.

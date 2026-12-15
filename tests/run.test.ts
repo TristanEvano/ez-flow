@@ -66,6 +66,7 @@ function world(conflictOn: string[] = []) {
     head: 'HEAD',
     mergeHead: false,
     unmerged: [] as string[],
+    commitError: null as string | null,
     commits: { 'refs/remotes/origin/hotfix/3.12.1': HEAD_SHA } as Record<string, string>,
     targets: {} as Record<string, string>,
     sleeps: [] as number[],
@@ -108,6 +109,7 @@ function world(conflictOn: string[] = []) {
     if (line.startsWith('rev-parse --verify --quiet refs/tags/')) return localTag(line.slice(37, -'^{commit}'.length))
     if (line.startsWith('rev-parse --verify --quiet ') && line.endsWith('^{commit}')) return commit(line.slice(27, -9).replace(/^--end-of-options /, ''))
     if (line === 'diff --name-only --diff-filter=U') return ran(s.unmerged.join('\n'))
+    if (line.startsWith('commit ') && s.commitError !== null) return { ...ran('', 128), stderr: s.commitError }
     if (line.startsWith('for-each-ref')) return ran(s.tags.join('\n'))
     if (line === 'worktree list --porcelain') return ran(listed())
     if (line.startsWith('merge-base --is-ancestor ')) return ran('', s.outside.has(args[2] ?? '') ? 1 : 0)
@@ -406,7 +408,7 @@ test('a conflict on an MR, Claude asked, then resumed', async () => {
     [
       `ez-flow : le merge de feature/PROJ-12-login dans hotfix/3.12.1 est en conflit dans le worktree ${WT}.`,
       'Fichiers en conflit : a.php.',
-      `Résous les conflits dans ce worktree uniquement, puis termine le merge avec \`git -C ${WT} commit --no-edit\`. Ne pousse rien.`,
+      `Résous les conflits dans ce worktree uniquement, puis indexe-les avec \`git -C ${WT} add\`. Ne commite pas et ne pousse rien : ez-flow s'en charge au clic sur Reprendre.`,
       'Rends compte ensuite : les fichiers touchés et, pour chacun, le choix fait et pourquoi.',
     ].join('\n'),
   ])
@@ -416,18 +418,31 @@ test('a conflict on an MR, Claude asked, then resumed', async () => {
   expect(nextStep(run)?.state).toBe('conflict')
   expect(nextStep(run)?.detail).toBe('a.php')
   expect(pushes()).toBe(1)
-  s.mergeHead = false
+  expect(s.lines).not.toContain(CONCLUDE)
   s.unmerged = []
-  s.commits = COMMITTED
+  s.commits = UNDER_WAY
   const merges = s.lines.filter(line => line.startsWith('git merge')).length
   run = await runStep(engine, ROOT, run, cfg)
   expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
   expect(pushes()).toBe(2)
+  expect(s.lines.indexOf(CONCLUDE)).toBeLessThan(s.lines.lastIndexOf('git push origin HEAD:refs/heads/hotfix/3.12.1'))
+  expect(s.lines).toContain(CONCLUDE)
   expect(s.lines.filter(line => line.startsWith('git merge')).length).toBe(merges)
   expect(s.lines.at(-1)).toBe('glab api -X DELETE projects/7/repository/branches/feature%2FPROJ-12-login')
 })
 
-test('a conflicted merge aborted instead of committed fails on Reprendre, nothing pushed', async () => {
+test('a merge git refuses to commit keeps its resolution for the next press, nothing pushed', async () => {
+  const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
+  s.commits = UNDER_WAY
+  s.mergeHead = true
+  s.commitError = 'fatal: unable to auto-detect email address'
+  const run = await runStep(engine, ROOT, setStep(doneUntil(hotfix(), 'mr:12'), 'mr:12', 'conflict'), cfg)
+  expect(nextStep(run)).toMatchObject({ id: 'mr:12', state: 'conflict', detail: 'fatal: unable to auto-detect email address' })
+  expect(s.lines.some(line => line.startsWith('git push'))).toBe(false)
+})
+
+test('a conflicted merge aborted instead of resolved fails on Reprendre, nothing pushed', async () => {
   const { engine, s } = world(['origin/feature/PROJ-12-login'])
   let run = await walk(engine, hotfix(), cfg)
   expect(nextStep(run)?.state).toBe('conflict')
@@ -440,7 +455,7 @@ test('a conflicted merge aborted instead of committed fails on Reprendre, nothin
   expect(nextStep(run)).toMatchObject({
     id: 'mr:12',
     state: 'failed',
-    detail: "Le merge de feature/PROJ-12-login dans hotfix/3.12.1 n'a pas été commité : relancez l'étape",
+    detail: "Le merge de feature/PROJ-12-login dans hotfix/3.12.1 n'est plus dans le worktree : relancez l'étape",
   })
   expect(pushes()).toBe(before)
   expect(s.lines.some(line => line.startsWith('glab api -X DELETE'))).toBe(false)
@@ -559,6 +574,7 @@ test('the preprod MR description gets its tag section once', async () => {
 
 // The merge of !12's branch into hotfix/3.12.1, as the detached worktree holds it.
 const UNDER_WAY = { HEAD: 't1', 'origin/hotfix/3.12.1': 't1', MERGE_HEAD: 's1', 'origin/feature/PROJ-12-login': 's1' }
+const CONCLUDE = 'git commit -a --no-edit'
 const COMMITTED = { 'HEAD^1': 't1', 'origin/hotfix/3.12.1': 't1', 'HEAD^2': 's1', 'origin/feature/PROJ-12-login': 's1' }
 
 test('a merge step left running with its merge under way is resumed, not redone', async () => {

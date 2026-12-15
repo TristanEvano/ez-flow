@@ -6,7 +6,7 @@ import type { Config } from './config'
 import type { Done } from './git'
 import { errorLine } from './git'
 import type { Mr } from './mrs'
-import { canPush, isCandidate, targetsOf, toMr } from './mrs'
+import { canPush, isCandidate, toMr } from './mrs'
 import type { Kind } from './version'
 
 type Glab = { ok: boolean; out: string; err: string }
@@ -93,7 +93,6 @@ async function candidate($: EngineInterface, root: string, project: number, iid:
     state: String(raw.state ?? ''),
     draft: raw.draft === true || raw.work_in_progress === true,
     detailed_merge_status: String(raw.detailed_merge_status ?? ''),
-    target_branch: String(raw.target_branch ?? ''),
     source_branch: String(raw.source_branch ?? ''),
   }
   const isOwn = raw.source_project_id === project
@@ -111,7 +110,7 @@ async function reread($: EngineInterface, root: string, project: number, listed:
   return found
 }
 
-// Open MRs towards the path's targets (any in preprod), approved and mergeable; error says what could not be read.
+// Open MRs whatever their target, approved and mergeable (neither asked in preprod); error says what could not be read.
 export async function candidates(
   $: EngineInterface,
   root: string,
@@ -119,16 +118,9 @@ export async function candidates(
   config: Config,
   kind: Kind,
 ): Promise<{ mrs: Mr[]; error: string | null }> {
-  const listed: Json[] = []
-  const targets = targetsOf(kind, config)
-  const filters = targets === null ? [''] : targets.map(target => `&target_branch=${encodeURIComponent(target)}`)
-  for (const filter of filters) {
-    const path = `projects/${project}/merge_requests?state=opened${filter}`
-    const page = await list($, root, path)
-    if (page.err !== null) return { mrs: [], error: glabSetup(page.err, config.gitlabHost) ?? `GitLab : ${errorLine(page.err)}` }
-    listed.push(...page.items)
-  }
-  const open = kind === 'preprod' ? listed : listed.filter(raw => raw.draft !== true && raw.work_in_progress !== true)
+  const listed = await list($, root, `projects/${project}/merge_requests?state=opened`)
+  if (listed.err !== null) return { mrs: [], error: glabSetup(listed.err, config.gitlabHost) ?? `GitLab : ${errorLine(listed.err)}` }
+  const open = kind === 'preprod' ? listed.items : listed.items.filter(raw => raw.draft !== true && raw.work_in_progress !== true)
   const found = await reread($, root, project, open, config, kind)
   const failures = found.filter(one => one.err !== null)
   const mrs = found.map(one => one.mr).filter((mr): mr is Mr => mr !== null)

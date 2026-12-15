@@ -847,13 +847,14 @@ test('an MR pushed to while GitLab marks it merged stops the wait, its new head 
   expect(s.lines.some(line => line.includes(' DELETE '))).toBe(false)
 })
 
-test('an MR not yet moved that aims at another branch than the path targets stops its step', async () => {
+test('a hotfix merges an MR aimed at develop, moved onto its branch', async () => {
   const { engine, s } = world()
   s.remote.add('hotfix/3.12.1')
   s.read['12'] = { state: 'opened', target_branch: 'develop', sha: 'a1b2c3d' }
+  s.commits['a1b2c3d'] = 'a1b2c3d'
   const run = await runStep(engine, ROOT, withSeen(), cfg)
-  expect(nextStep(run)).toMatchObject({ state: 'failed', detail: "!12 vise develop au lieu de main : rétablissez sa cible puis relancez l'étape" })
-  expect(s.lines.some(line => line.includes('-X PUT'))).toBe(false)
+  expect(run.steps.find(step => step.id === 'mr:12')?.state).toBe('done')
+  expect(s.targets['12']).toBe('hotfix/3.12.1')
 })
 
 test('mrTitle follows the repository style for each path', () => {

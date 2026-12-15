@@ -3,14 +3,14 @@ import type { Elements, EngineInterface, Register, RenderElement, Timer, UiPress
 
 import type { Config } from './config'
 import { isJiraOn, readConfig } from './config'
-import { errorLine, fetchAll, repoRoot, tags } from './git'
+import { broughtAlong, errorLine, fetchAll, repoRoot, tags } from './git'
 import { candidates, glab, glabSetup, projectId } from './gitlab'
 import { detectJira } from './jira'
-import { matchesFilter } from './mrs'
+import { matchesFilter, originOf } from './mrs'
 import { askConflictFix, dropRun, leftovers, loadRun, runStep, saveRun, writeChangelog } from './run'
 import { isAwaitingPipeline, nextStep, planRun, setStep } from './steps'
 import { checkTag, parseTag, proposeTag, rcFor } from './version'
-import type { Draft, Kind, Mr, Run, Step, StepState } from '../types'
+import type { Brought, Draft, Kind, Mr, Run, Step, StepState } from '../types'
 
 const PANE = 'ez-flow'
 const TITLE = 'ez-flow'
@@ -60,6 +60,7 @@ const EMPTY: Draft = {
   tag: '',
   tagError: null,
   candidates: [],
+  brought: [],
   chosen: [],
   filter: '',
   isFetching: true,
@@ -219,6 +220,8 @@ async function refreshTags($: EngineInterface): Promise<void> {
 async function retryFetch($: EngineInterface): Promise<void> {
   if (isLocked || !hasLoaded) return void (await ensureLoaded($))
   await refreshTags($)
+  // The commits the MRs bring along are counted on the branches just fetched.
+  await loadMrs($)
 }
 
 async function retryMrs($: EngineInterface): Promise<void> {
@@ -262,11 +265,25 @@ async function submitTag($: EngineInterface, value: string): Promise<void> {
   await setDraft($, { tag, tagError: checkTag(kind, tag, known.all) })
 }
 
-async function loadCandidates($: EngineInterface): Promise<{ mrs: Mr[]; error: string | null }> {
+async function loadCandidates($: EngineInterface): Promise<{ mrs: Mr[]; brought: Brought[]; error: string | null }> {
   const repo = await rootOf($)
   const project = repo === null ? null : await projectId($, repo)
-  if (repo === null || project === null) return { mrs: [], error: NO_PROJECT }
-  return candidates($, repo, project, config, (await read($, draft)).kind)
+  if (repo === null || project === null) return { mrs: [], brought: [], error: NO_PROJECT }
+  const { kind } = await read($, draft)
+  const found = await candidates($, repo, project, config, kind)
+  return { ...found, brought: await broughtBy($, repo, found.mrs, kind) }
+}
+
+// The MRs that would deliver commits of another branch along with their own, or whose commits could not be counted.
+async function broughtBy($: EngineInterface, repo: string, mrs: Mr[], kind: Kind): Promise<Brought[]> {
+  const found: Brought[] = []
+  for (const mr of mrs) {
+    const origin = originOf(mr, kind, config)
+    if (origin === null) continue
+    const count = await broughtAlong($, repo, mr.sourceBranch, origin.from, origin.base)
+    if (count !== 0) found.push({ iid: mr.iid, ...origin, count })
+  }
+  return found
 }
 
 // The MR list again; the MRs checked stay checked while they are still listed.
@@ -279,6 +296,7 @@ async function loadMrs($: EngineInterface): Promise<void> {
   await update($, draft, value => ({
     ...value,
     candidates: found.mrs,
+    brought: found.brought,
     chosen: value.chosen.filter(iid => found.mrs.some(mr => mr.iid === iid)),
     mrError: found.error,
     isLoadingMrs: false,
@@ -558,6 +576,11 @@ function drawInfo(v: View, key: string, name: string, value: string, color?: 'su
   )
 }
 
+function broughtText({ from, base, count }: Brought): string {
+  if (count === null) return `⚠️ commits de ${from} absents de ${base} : non vérifiés`
+  return `⚠️ embarque ${count} commit${count > 1 ? 's' : ''} de ${from} absent${count > 1 ? 's' : ''} de ${base}`
+}
+
 function drawSummaryMrs(v: View, mrs: Mr[]): RenderElement {
   const { Box, Text } = v.els
   if (mrs.length === 0) return drawInfo(v, 'sum-mrs', '🔀 MR :', 'aucune')
@@ -566,9 +589,12 @@ function drawSummaryMrs(v: View, mrs: Mr[]): RenderElement {
       <Text>{`🔀 MR (${mrs.length}) :`}</Text>
       <Box flexDirection="column" paddingLeft={3}>
         {mrs.map(mr => (
-          <Box flexDirection="row" gap={1}>
-            <Text weight="bold">{`!${mr.iid}`}</Text>
-            <Text wrap="truncate-end">{mr.title}</Text>
+          <Box flexDirection="column">
+            <Box flexDirection="row" gap={1}>
+              <Text weight="bold">{`!${mr.iid}`}</Text>
+              <Text wrap="truncate-end">{mr.title}</Text>
+            </Box>
+            {v.draft.brought.filter(one => one.iid === mr.iid).map(one => <Text color="warning">{broughtText(one)}</Text>)}
           </Box>
         ))}
       </Box>

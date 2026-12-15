@@ -18,6 +18,9 @@ export type Mr = {
   sha?: string
 }
 
+// Commits of `from` missing from `base` that an MR brings along; count null when they could not be counted.
+export type Brought = { iid: number; from: string; base: string; count: number | null }
+
 export type StepState = 'todo' | 'running' | 'done' | 'failed' | 'conflict'
 
 export type StepId =
@@ -69,6 +72,7 @@ export type Draft = {
   tag: string
   tagError: string | null
   candidates: Mr[]
+  brought: Brought[]
   chosen: number[]
   filter: string
   // The fetch of the branches and tags, made when the pane opens.

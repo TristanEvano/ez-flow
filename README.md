@@ -63,13 +63,15 @@ d'après ceux du dessus :
 1. **Parcours** : hotfix (présélectionné), release ou preprod ; **Preprod** : la branche de preprod, en preprod seulement.
 2. **Tag** : proposé d'après les tags d'`origin` (patch pour un hotfix, mineure pour une release, `-rcN` en preprod),
    reproposé à chaque changement de parcours, modifiable ; un tag déjà existant est refusé.
-3. **MR** : en hotfix et en release, les MR ouvertes, approuvées et mergeables, hors brouillon, qui visent `main`
-   (hotfix) ou `main` et `develop` (release) ; en preprod, toutes les MR ouvertes, brouillons compris, sans
-   approbation ni statut de merge exigés, quelle que soit leur cible, sauf celles qui partent de `main`, `develop` ou
-   d'une branche de preprod. À cocher (filtre par titre, branche ou ticket). Les MR venant d'un fork ne sont jamais
-   proposées ; en hotfix et en release, ni celles dont la branche source est `main`, `develop`, une branche de
-   preprod, de hotfix ou de release (ez-flow supprime la branche source d'une MR mergée).
+3. **MR** : en hotfix et en release, les MR ouvertes, approuvées et mergeables (pipeline et fils de discussion compris,
+   si le projet GitLab les exige pour merger), hors brouillon ; en preprod, toutes les MR ouvertes, brouillons compris,
+   sans approbation ni statut de merge exigés. Leur cible ne compte pas. À cocher (filtre par titre, branche ou
+   ticket). Les MR venant d'un fork ne sont jamais proposées, ni celles qui partent de `main`, `develop` ou d'une
+   branche de preprod ; en hotfix et en release, ni celles qui partent d'une branche de hotfix ou de release (ez-flow
+   supprime la branche source d'une MR mergée).
 4. **Résumé** (branche, tag, MR, état Jira, label), puis **Lancer** (grisé tant qu'un champ est en erreur ou en chargement).
+   Une MR cochée qui emporterait en production des commits d'une autre branche (partie de `develop` pour un hotfix, par
+   exemple) est signalée avec leur nombre (« ⚠️ embarque 3 commits de develop absents de main ») ; **Lancer** reste possible.
 5. **Déroulé automatique** : après **Lancer**, les étapes s'enchaînent seules jusqu'à la fin ou au premier arrêt. Une
    barre de progression dit l'action en cours (**Merge de !15**, **En attente du pipeline**, **Tag 3.12.3**…) et le
    nombre d'étapes faites ; dessous, le lien de la MR du parcours dès qu'elle existe. Les étapes sont regroupées

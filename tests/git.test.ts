@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
 
-import { cleanWorktree, detachAt, dropWorktree, errorLine, fetchAll, fetchBranches, isMergeResolved, mergedAt, mergeInto, prepareWorktree, pushHead, pushTag, remoteHas, tagHead, tags } from '../hooks/git'
+import { broughtAlong, cleanWorktree, detachAt, dropWorktree, errorLine, fetchAll, fetchBranches, isMergeResolved, mergedAt, mergeInto, prepareWorktree, pushHead, pushTag, remoteHas, tagHead, tags } from '../hooks/git'
 
 const ROOT = '/work/app'
 const WT = `${ROOT}/.git/ez-flow/3.12.1`
@@ -230,4 +230,15 @@ test('errorLine skips the warnings and takes the line that explains', () => {
   expect(errorLine([...SSH_WARNING, 'Connection closed by remote host'].join('\n'))).toBe('Connection closed by remote host')
   expect(errorLine(SSH_WARNING.join('\n'))).toBe(SSH_WARNING[0])
   expect(errorLine('\n\n')).toBe('')
+})
+
+test('broughtAlong counts the commits of the other branch, not those of the MR', async () => {
+  const count = 'git rev-list --count --no-merges refs/remotes/origin/feature/x ^refs/remotes/origin/main'
+  const { engine } = world([
+    [`${count} ^refs/remotes/origin/develop`, ran('2\n')],
+    [count, ran('5\n')],
+  ])
+  expect(await broughtAlong(engine, ROOT, 'feature/x', 'develop', 'main')).toBe(3)
+  const unknown = world([[count, ran('', 128, 'fatal: bad revision')]])
+  expect(await broughtAlong(unknown.engine, ROOT, 'feature/x', 'develop', 'main')).toBeNull()
 })

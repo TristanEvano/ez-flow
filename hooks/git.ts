@@ -105,6 +105,20 @@ export async function tags($: EngineInterface, root: string, mainBranch: string)
   return { main: lines(main.stdout), all: lines(all.stdout) }
 }
 
+// How many commits of origin/<from> missing from origin/<base> come with origin/<source>, merge commits left out;
+// null when a branch is not known locally.
+export async function broughtAlong($: EngineInterface, root: string, source: string, from: string, base: string): Promise<number | null> {
+  const ahead = await countOf($, root, source, [base])
+  const own = await countOf($, root, source, [base, from])
+  return ahead === null || own === null ? null : ahead - own
+}
+
+async function countOf($: EngineInterface, root: string, source: string, without: string[]): Promise<number | null> {
+  const refs = without.map(branch => `^refs/remotes/origin/${branch}`)
+  const run = await git($, root, ['rev-list', '--count', '--no-merges', `refs/remotes/origin/${source}`, ...refs])
+  return run.exitCode === 0 ? Number(run.stdout.trim()) : null
+}
+
 // origin/<branch> is known locally.
 export async function isUpToDate($: EngineInterface, root: string, branch: string): Promise<boolean> {
   const run = await git($, root, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`])

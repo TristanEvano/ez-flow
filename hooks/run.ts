@@ -34,7 +34,7 @@ import type { Pipeline } from './gitlab'
 import { addLabel, createMr, deleteBranch, findMr, glab, headPipeline, projectId, pushRights, retarget, setDescription } from './gitlab'
 import { moveTickets, ticketTitle } from './jira'
 import type { Mr } from './mrs'
-import { isSha, targetsOf } from './mrs'
+import { isSha } from './mrs'
 import type { Run, Step, StepId, StepState } from './steps'
 import { isRun, nextStep, setStep, storeKey } from './steps'
 import { checkTag } from './version'
@@ -347,8 +347,6 @@ async function liveMr($: EngineInterface, ctx: Ctx, mr: Mr): Promise<{ isMerged:
   if (!read.ok) return { end: failed(`GitLab : ${errorLine(read.err) || 'échec'}`) }
   const live = jsonObject(read.out)
   if (live.state === 'merged' && live.target_branch === ctx.run.branch) return { isMerged: true }
-  const misplaced = wrongTarget(ctx, mr, live.target_branch)
-  if (misplaced !== null) return { end: failed(misplaced) }
   const sha = isSha(live.sha) ? live.sha : ''
   if (mr.sha !== undefined && sha === '') return { end: failed(`GitLab : commit de tête de !${mr.iid} illisible`) }
   const approved = await isApproved($, ctx, base, live.target_branch)
@@ -358,13 +356,6 @@ async function liveMr($: EngineInterface, ctx: Ctx, mr: Mr): Promise<{ isMerged:
   const isDraft = !isPreprod && (live.draft === true || live.work_in_progress === true)
   if (live.state === 'opened' && !isDraft && (approved || isPreprod) && isSame) return { isMerged: false }
   return { end: isSame ? failed(changedText(mr)) : changedMr(ctx.run, mr, sha) }
-}
-
-// Not yet moved onto the run's branch, the MR must still aim at one of the path's targets.
-function wrongTarget(ctx: Ctx, mr: Mr, target: unknown): string | null {
-  const targets = targetsOf(ctx.run.kind, ctx.config)
-  if (targets === null || target === ctx.run.branch || targets.includes(String(target))) return null
-  return `!${mr.iid} vise ${String(target)} au lieu de ${targets.join(' ou ')} : rétablissez sa cible puis relancez l'étape`
 }
 
 // Approval checked before the MR is moved onto the run's branch only: GitLab may judge it again by the new target's rules.

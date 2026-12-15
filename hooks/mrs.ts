@@ -65,11 +65,13 @@ export function ticketOf(mr: Pick<Mr, 'sourceBranch' | 'title' | 'description'>)
   )
 }
 
-// A hotfix carries only MRs towards main; a release, those towards main or develop.
-// The branches a path's MRs may aim at; null for any (a preprod carries work still under way, whatever its target).
-export function targetsOf(kind: Kind, config: Config): string[] | null {
+// The branch whose commits an MR may bring along, and the one the path starts from; null when nothing can slip in.
+// An MR towards main may still have been branched off develop.
+export function originOf(mr: Mr, kind: Kind, config: Config): { from: string; base: string } | null {
   if (kind === 'preprod') return null
-  return kind === 'hotfix' ? [config.mainBranch] : [config.mainBranch, config.developBranch]
+  const base = kind === 'hotfix' ? config.mainBranch : config.developBranch
+  const from = mr.targetBranch === config.mainBranch ? config.developBranch : mr.targetBranch
+  return from === base ? null : { from, base }
 }
 
 // A gitflow branch (main, develop, a preprod, a hotfix or release branch) is never carried as an MR's source.
@@ -79,7 +81,7 @@ function isFlowBranch(branch: string, config: Config): boolean {
 }
 
 export function isCandidate(
-  raw: { state: string; draft: boolean; detailed_merge_status: string; target_branch: string; source_branch: string },
+  raw: { state: string; draft: boolean; detailed_merge_status: string; source_branch: string },
   approved: boolean,
   config: Config,
   kind: Kind,
@@ -89,8 +91,8 @@ export function isCandidate(
   // branches themselves (the one deployed would be merged into itself), drafts, unapproved MRs, any target or status.
   if (kind === 'preprod') return ![config.mainBranch, config.developBranch, ...config.preprods.map(one => one.branch)].includes(raw.source_branch)
   if (isFlowBranch(raw.source_branch, config)) return false
-  const targets = targetsOf(kind, config) ?? []
-  return !raw.draft && raw.detailed_merge_status === 'mergeable' && approved && targets.includes(raw.target_branch)
+  // Whatever its target: the run moves the MR onto its own branch.
+  return !raw.draft && raw.detailed_merge_status === 'mergeable' && approved
 }
 
 export function matchesFilter(mr: Mr, text: string): boolean {

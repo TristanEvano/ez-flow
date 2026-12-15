@@ -43,8 +43,7 @@ const json = (value: unknown) => ran(JSON.stringify(value))
 
 test('candidates keeps only the approved, mergeable MR, each read alone', async () => {
   const { engine, calls } = world([
-    ['merge_requests?state=opened&target_branch=main&per_page=100&page=1', json([raw(1, 'checking'), raw(2, 'mergeable'), raw(3, 'unchecked')])],
-    ['merge_requests?state=opened&target_branch=develop&per_page=100&page=1', json([])],
+    ['merge_requests?state=opened&per_page=100&page=1', json([raw(1, 'checking'), raw(2, 'mergeable'), raw(3, 'unchecked')])],
     ['merge_requests/1', json(raw(1, 'mergeable'))],
     ['merge_requests/2', json(raw(2, 'mergeable'))],
     ['merge_requests/3', json(raw(3, 'conflict'))],
@@ -59,32 +58,22 @@ test('candidates keeps only the approved, mergeable MR, each read alone', async 
   expect(calls.some(call => call.line === 'glab api projects/7/merge_requests/1')).toBe(true)
 })
 
-test('candidates of a hotfix lists only the MRs towards main', async () => {
-  const { engine, calls } = world([
-    ['target_branch=main&per_page=100&page=1', json([raw(1, 'mergeable')])],
-    ['merge_requests/1', json({ ...raw(1, 'mergeable'), sha: 'abc1234' })],
-    ['merge_requests/1/approvals', json({ approved: true })],
-  ])
-  const found = await candidates(engine, ROOT, 7, cfg, 'hotfix')
-  expect(found.mrs.map(mr => [mr.iid, mr.sha])).toEqual([[1, 'abc1234']])
-  expect(calls.some(call => call.line.includes('target_branch=develop'))).toBe(false)
-})
-
-test('candidates of a preprod lists the open MRs whatever their target', async () => {
-  const { engine, calls } = world([
-    ['merge_requests?state=opened&per_page=100&page=1', json([{ ...raw(1, 'mergeable'), target_branch: 'feature/refonte' }])],
-    ['merge_requests/1', json({ ...raw(1, 'mergeable'), target_branch: 'feature/refonte', sha: 'abc1234' })],
-    ['merge_requests/1/approvals', json({ approved: true })],
-  ])
-  const found = await candidates(engine, ROOT, 7, cfg, 'preprod')
-  expect(found.mrs.map(mr => [mr.iid, mr.targetBranch])).toEqual([[1, 'feature/refonte']])
-  expect(calls.some(call => call.line.includes('target_branch='))).toBe(false)
+test('candidates lists the open MRs whatever their target, on every path', async () => {
+  for (const kind of ['hotfix', 'release', 'preprod'] as const) {
+    const { engine, calls } = world([
+      ['merge_requests?state=opened&per_page=100&page=1', json([raw(1, 'mergeable')])],
+      ['merge_requests/1', json({ ...raw(1, 'mergeable'), target_branch: 'feature/refonte', sha: 'abc1234' })],
+      ['merge_requests/1/approvals', json({ approved: true })],
+    ])
+    const found = await candidates(engine, ROOT, 7, cfg, kind)
+    expect(found.mrs.map(mr => [mr.iid, mr.targetBranch, mr.sha])).toEqual([[1, 'feature/refonte', 'abc1234']])
+    expect(calls.some(call => call.line.includes('target_branch='))).toBe(false)
+  }
 })
 
 test('candidates leaves out an MR from a gitflow branch', async () => {
   const { engine } = world([
-    ['target_branch=main&per_page=100&page=1', json([raw(1, 'mergeable'), raw(2, 'mergeable')])],
-    ['target_branch=develop&per_page=100&page=1', json([])],
+    ['merge_requests?state=opened&per_page=100&page=1', json([raw(1, 'mergeable'), raw(2, 'mergeable')])],
     ['merge_requests/1', json(raw(1, 'mergeable'))],
     ['merge_requests/2', json({ ...raw(2, 'mergeable'), source_branch: 'develop' })],
     ['merge_requests/1/approvals', json({ approved: true })],
@@ -95,8 +84,7 @@ test('candidates leaves out an MR from a gitflow branch', async () => {
 
 test('candidates leaves out an MR from a fork', async () => {
   const { engine } = world([
-    ['target_branch=main&per_page=100&page=1', json([raw(1, 'mergeable'), raw(2, 'mergeable')])],
-    ['target_branch=develop&per_page=100&page=1', json([])],
+    ['merge_requests?state=opened&per_page=100&page=1', json([raw(1, 'mergeable'), raw(2, 'mergeable')])],
     ['merge_requests/1', json(raw(1, 'mergeable'))],
     ['merge_requests/2', json({ ...raw(2, 'mergeable'), source_project_id: 99 })],
     ['merge_requests/1/approvals', json({ approved: true })],
@@ -108,9 +96,9 @@ test('candidates leaves out an MR from a fork', async () => {
 })
 
 test('candidates: a failed list gives the error, no MR', async () => {
-  const { engine } = world([['target_branch=main&per_page=100&page=1', ran('', 1, 'HTTP 502 Bad Gateway')]])
+  const { engine } = world([['merge_requests?state=opened&per_page=100&page=1', ran('', 1, 'HTTP 502 Bad Gateway')]])
   expect(await candidates(engine, ROOT, 7, cfg, 'release')).toEqual({ mrs: [], error: 'GitLab : HTTP 502 Bad Gateway' })
-  const expired = world([['target_branch=main&per_page=100&page=1', ran('', 1, 'HTTP 401 Unauthorized')]])
+  const expired = world([['merge_requests?state=opened&per_page=100&page=1', ran('', 1, 'HTTP 401 Unauthorized')]])
   const host = readConfig({ gitlabHost: 'gitlab.example.com' })
   expect((await candidates(expired.engine, ROOT, 7, host, 'release')).error).toBe(
     "glab n'est pas connecté à gitlab.example.com : glab auth login --hostname gitlab.example.com",
@@ -119,8 +107,7 @@ test('candidates: a failed list gives the error, no MR', async () => {
 
 test('candidates: an MR that cannot be read again is counted, the others kept', async () => {
   const { engine } = world([
-    ['target_branch=main&per_page=100&page=1', json([raw(1, 'checking'), raw(2, 'checking')])],
-    ['target_branch=develop&per_page=100&page=1', json([])],
+    ['merge_requests?state=opened&per_page=100&page=1', json([raw(1, 'checking'), raw(2, 'checking')])],
     ['merge_requests/1', json(raw(1, 'mergeable'))],
     ['merge_requests/2', ran('', 1, 'HTTP 500 Internal Server Error')],
     ['merge_requests/1/approvals', json({ approved: true })],
@@ -142,8 +129,7 @@ test('candidates reads 6 MRs at a time at most', async () => {
     await Promise.resolve()
     running -= 1
     const line = argv.join(' ')
-    if (line.includes('target_branch=main')) return json(many)
-    if (line.includes('target_branch=develop')) return json([])
+    if (line.includes('state=opened')) return json(many)
     return line.endsWith('/approvals') ? json({ approved: true }) : json(raw(Number(line.split('/').pop()), 'mergeable'))
   }
   const engine = { process: { run } } as unknown as EngineInterface

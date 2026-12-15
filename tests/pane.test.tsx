@@ -59,9 +59,6 @@ const rawMr = (iid: number, source: string, target: string, title: string, autho
 
 const GITLAB: Record<string, unknown> = {
   'repo view -F json': { id: 42 },
-  'api projects/42/merge_requests?state=opened&target_branch=main&per_page=100&page=1': [{ iid: 12, draft: false }],
-  'api projects/42/merge_requests?state=opened&target_branch=develop&per_page=100&page=1': [{ iid: 13, draft: false }],
-  // A preprod lists every open MR, whatever its target.
   'api projects/42/merge_requests?state=opened&per_page=100&page=1': [{ iid: 12, draft: false }, { iid: 13, draft: false }],
   'api projects/42/merge_requests/12': rawMr(12, 'feature/PROJ-12-login', 'main', 'Connexion', 'alice'),
   'api projects/42/merge_requests/13': rawMr(13, 'feature/PROJ-13-export', 'develop', 'Export', 'bob'),
@@ -119,6 +116,8 @@ type World = {
   lsGate: Promise<void> | null
   // The next state writes refused.
   refusedWrites: number
+  // Commits of develop missing from main that every MR brings along.
+  ahead: number
 }
 
 function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
@@ -134,6 +133,7 @@ function gitAnswer(w: World, args: string): { value: ProcessRunResult } {
   if (args === 'rev-parse --verify --quiet MERGE_HEAD') return ran('', w.isMerging ? 0 : 1)
   if (args === 'diff --name-only --diff-filter=U') return ran(w.isMerging ? 'a.php' : '')
   if (args.startsWith('merge ') && w.conflictOn.some(source => args.endsWith(`origin/${source}`))) return conflicted(w)
+  if (args.startsWith('rev-list --count ')) return ran(args.includes('^refs/remotes/origin/develop') ? '1' : String(1 + w.ahead))
   if (args.startsWith('push origin HEAD:refs/heads/')) pushed(w, args.slice('push origin HEAD:refs/heads/'.length))
   return ran('')
 }
@@ -193,6 +193,7 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     heads: {},
     lsGate: null,
     refusedWrites: 0,
+    ahead: 0,
     ...w,
   }
   if (state.isRestored) on('ui.panes', () => ({ value: [{ id: 'ez-flow', title: 'ez-flow', isShown: true, isFocused: false, isPlaced: true }] }))
@@ -338,6 +339,18 @@ test('the form opens on Hotfix → production, its tag and MRs loaded', async ($
   await ui.unmount()
 })
 
+test('a hotfix offers an MR aimed at develop, the summary tells the commits of develop it brings along', async ($, on) => {
+  world(on, {}, { ahead: 3 })
+  const ui = await open($)
+  expect(await ui.find({ type: 'Text', text: /embarque/ })).toBeUndefined()
+  await ui.press({ key: 'mr-13' })
+  expect((await ui.find({ type: 'Text', text: /embarque/ }))?.text).toBe('⚠️ embarque 3 commits de develop absents de main')
+  expect(await isLaunchOff(ui)).toBe(false)
+  await ui.select({ key: 'path', value: 'release' })
+  expect(await ui.find({ type: 'Text', text: /embarque/ })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('in preprod, a plain X.Y.Z becomes its next release candidate on Enter', { options: PREPRODS }, async ($, on) => {
   world(on)
   const ui = await open($)
@@ -390,8 +403,6 @@ test('the MR list filters on a ticket, Lancer then runs the whole path', async (
   expect(await labelOf(ui, 'mr-13')).toBe('☐ !13 Export · bob · PROJ-13')
   await ui.select({ key: 'path', value: 'hotfix' })
   expect(await labelOf(ui, 'mr-12')).toBe('☐ !12 Connexion · alice · PROJ-12')
-  expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
-  expect(w.lines.filter(line => line.includes('target_branch=develop'))).toHaveLength(1)
   await ui.input({ key: 'filter', text: 'PROJ-12', kind: 'change' })
   expect(await ui.find({ type: 'Button', key: 'mr-12' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
@@ -420,12 +431,15 @@ test('changing the path proposes its tag again and keeps the checked MRs still l
   await ui.press({ key: 'mr-12' })
   await ui.press({ key: 'mr-13' })
   await ui.input({ key: 'tag', text: '3.13.5', kind: 'change' })
+  const mr13 = 'api projects/42/merge_requests/13'
+  w.gitlab[mr13] = { ...rawMr(13, 'feature/PROJ-13-export', 'develop', 'Export', 'bob'), detailed_merge_status: 'conflict' }
   await ui.select({ key: 'path', value: 'hotfix' })
   expect(await tagOf(ui)).toBe('3.12.1')
   expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
   expect(await ui.find({ type: 'Button', key: 'mr-13' })).toBeUndefined()
   expect(await infoOf(ui, 'sum-branch')).toBe('🌿 Branche : hotfix/3.12.1')
   expect(await infoOf(ui, 'sum-mrs')).toBe('🔀 MR (1) : !12 Connexion')
+  w.gitlab[mr13] = GITLAB[mr13]
   await ui.select({ key: 'path', value: 'release' })
   expect(await tagOf(ui)).toBe('3.13.0')
   expect(await labelOf(ui, 'mr-12')).toBe('☑ !12 Connexion · alice · PROJ-12')
@@ -484,7 +498,7 @@ test('while the steps run, the progress names the action under way and only a gr
 const MR13: Mr = { ...MR12, iid: 13, title: 'Export', sourceBranch: 'feature/PROJ-13-export', webUrl: 'https://gitlab.example.com/group/app/-/merge_requests/13', ticket: 'PROJ-13' }
 const GITLAB_MAIN = { ...GITLAB, 'api projects/42/merge_requests/13': rawMr(13, 'feature/PROJ-13-export', 'main', 'Export', 'bob') }
 // Both MRs aim at main: a hotfix can take them.
-const GITLAB_TWO = { ...GITLAB_MAIN, 'api projects/42/merge_requests?state=opened&target_branch=main&per_page=100&page=1': [{ iid: 12, draft: false }, { iid: 13, draft: false }] }
+const GITLAB_TWO = { ...GITLAB_MAIN, 'api projects/42/merge_requests?state=opened&per_page=100&page=1': [{ iid: 12, draft: false }, { iid: 13, draft: false }] }
 // The run branch and the MRs' branches on origin, as the merge steps fetch them.
 const ON_ORIGIN: Partial<World> = { taken: [], onOrigin: ['hotfix/3.12.1', 'feature/PROJ-12-login', 'feature/PROJ-13-export'] }
 const mergesOf = (w: World, source: string) => w.lines.filter(line => line.startsWith('git merge ') && line.endsWith(`origin/${source}`))
@@ -890,7 +904,7 @@ test('a failed fetch shows its cause past the SSH warning, Réessayer fetches ag
 
 test('a failed MR list greys Lancer, Réessayer loads it again', async ($, on) => {
   const w = world(on)
-  const mainMrs = 'api projects/42/merge_requests?state=opened&target_branch=main&per_page=100&page=1'
+  const mainMrs = 'api projects/42/merge_requests?state=opened&per_page=100&page=1'
   delete w.gitlab[mainMrs]
   const ui = await open($)
   expect((await ui.find({ type: 'Text', text: /^GitLab/ }))?.text).toBe('GitLab : HTTP 404')

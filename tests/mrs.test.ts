@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { readConfig } from '../hooks/config'
-import { canPush, isCandidate, matchesFilter, ticketOf, toMr } from '../hooks/mrs'
+import { canPush, isCandidate, matchesFilter, originOf, ticketOf, toMr } from '../hooks/mrs'
 
 test('ticket found in branch, title, [#KEY], description', () => {
   expect(ticketOf({ sourceBranch: 'feature/PROJ-12-login', title: 'x', description: '' })).toBe('PROJ-12')
@@ -40,9 +40,8 @@ test('MR read from the GitLab API', () => {
 })
 
 test('candidates', () => {
-  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'develop', source_branch: 'feature/x' }
+  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', source_branch: 'feature/x' }
   expect(isCandidate(ok, true, readConfig({}), 'release')).toBe(true)
-  expect(isCandidate({ ...ok, target_branch: 'main' }, true, readConfig({}), 'release')).toBe(true)
   expect(isCandidate(ok, false, readConfig({}), 'release')).toBe(false)
   expect(isCandidate({ ...ok, state: 'merged' }, true, readConfig({}), 'release')).toBe(false)
   expect(isCandidate({ ...ok, detailed_merge_status: 'conflict' }, true, readConfig({}), 'release')).toBe(false)
@@ -52,23 +51,23 @@ test('candidates', () => {
   expect(isCandidate({ ...ok, draft: true, detailed_merge_status: 'draft_status' }, false, readConfig({}), 'preprod')).toBe(true)
   expect(isCandidate({ ...ok, detailed_merge_status: 'conflict' }, false, readConfig({}), 'preprod')).toBe(true)
   expect(isCandidate({ ...ok, state: 'closed' }, true, readConfig({}), 'preprod')).toBe(false)
-  expect(isCandidate({ ...ok, target_branch: 'feature/x' }, true, readConfig({}), 'release')).toBe(false)
 })
 
-test('a hotfix carries only MRs towards main, a release those towards main or develop', () => {
-  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'main', source_branch: 'feature/x' }
+test('the branch whose commits an MR may bring along', () => {
   const config = readConfig({})
-  expect(isCandidate(ok, true, config, 'hotfix')).toBe(true)
-  expect(isCandidate({ ...ok, target_branch: 'develop' }, true, config, 'hotfix')).toBe(false)
-  expect(isCandidate({ ...ok, target_branch: 'develop' }, true, config, 'release')).toBe(true)
-  expect(isCandidate({ ...ok, target_branch: 'develop' }, true, config, 'preprod')).toBe(true)
-  // A preprod carries work still under way, whatever its target.
-  expect(isCandidate({ ...ok, target_branch: 'feature/refonte' }, true, config, 'preprod')).toBe(true)
-  expect(isCandidate({ ...ok, target_branch: 'feature/refonte' }, true, config, 'release')).toBe(false)
+  const towards = (target_branch: string) => toMr({ iid: 1, title: 't', source_branch: 'feature/x', target_branch })!
+  expect(originOf(towards('develop'), 'hotfix', config)).toEqual({ from: 'develop', base: 'main' })
+  // Branched off develop by mistake, perhaps.
+  expect(originOf(towards('main'), 'hotfix', config)).toEqual({ from: 'develop', base: 'main' })
+  expect(originOf(towards('feature/refonte'), 'hotfix', config)).toEqual({ from: 'feature/refonte', base: 'main' })
+  expect(originOf(towards('feature/refonte'), 'release', config)).toEqual({ from: 'feature/refonte', base: 'develop' })
+  expect(originOf(towards('develop'), 'release', config)).toBeNull()
+  expect(originOf(towards('main'), 'release', config)).toBeNull()
+  expect(originOf(towards('feature/refonte'), 'preprod', config)).toBeNull()
 })
 
 test('an MR whose source is a gitflow branch is never a candidate', () => {
-  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'main', source_branch: 'feature/x' }
+  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', source_branch: 'feature/x' }
   const config = readConfig({ preprods: 'feature/deploy-preprod=Preprod 1', hotfixPrefix: 'hf-', releasePrefix: 'rel/' })
   for (const source of ['develop', 'main', 'feature/deploy-preprod', 'hf-3.12.1', 'rel/3.13.0']) {
     expect(isCandidate({ ...ok, source_branch: source }, true, config, 'release')).toBe(false)
@@ -78,7 +77,7 @@ test('an MR whose source is a gitflow branch is never a candidate', () => {
 })
 
 test('a preprod leaves out only main, develop and the preprod branches as sources', () => {
-  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', target_branch: 'develop', source_branch: 'feature/x' }
+  const ok = { state: 'opened', draft: false, detailed_merge_status: 'mergeable', source_branch: 'feature/x' }
   const config = readConfig({ preprods: 'feature/deploy-preprod=Preprod 1', hotfixPrefix: 'hf-', releasePrefix: 'rel/' })
   for (const source of ['develop', 'main', 'feature/deploy-preprod']) {
     expect(isCandidate({ ...ok, source_branch: source }, true, config, 'preprod')).toBe(false)

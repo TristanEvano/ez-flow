@@ -79,10 +79,9 @@ type Els = Pick<Elements['terminal'], 'Box' | 'Text' | 'Button' | 'Input' | 'Sel
 type Phase = 'going' | 'awaiting' | 'stopped'
 type View = { els: Els; draft: Draft; run: Run | null; isBusy: boolean; isAbandoning: boolean }
 
-// Options in force; Jira detected once found; the session's folder, its repository and its tags.
+// Options in force; Jira detected once found; the session's repository and its tags.
 let config: Config = readConfig({})
 let detected: Config | null = null
-let cwd = ''
 let root: string | null = null
 type Tags = { main: string[]; all: string[]; isRead: boolean }
 
@@ -97,7 +96,8 @@ let mrLoads = 0
 let pending: { key: string; timer: Timer } | null = null
 
 async function rootOf($: EngineInterface): Promise<string | null> {
-  if (root === null) root = await repoRoot($, cwd)
+  // Read when needed, not at session.start: a mod enabled during the session never sees that event.
+  if (root === null) root = await repoRoot($, await $.session.root())
   return root
 }
 
@@ -835,7 +835,6 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    cwd = e.cwd
     root = null
     await update($, busy, () => false)
     await update($, isAbandoning, () => false)

@@ -212,6 +212,7 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     return { value: { isPlaced: true } }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: ROOT }))
   on('tool.list', () => ({ value: state.tools }))
   on('state.set', (_, e, next) => (state.refusedWrites-- > 0 ? { deny: 'refusé' } : next(e)))
   on('ui.toast', (_, e) => {
@@ -233,6 +234,8 @@ function world(on: On, stored: Record<string, unknown> = {}, w: Partial<World> =
     state.lines.push(e.argv.join(' '))
     if (args === 'fetch --prune --no-tags origin' && state.gate !== null) await state.gate
     if (args.startsWith('ls-remote ') && state.lsGate !== null) await state.lsGate
+    // Out of the session's folder, git finds no repository
+    if (args === 'rev-parse --show-toplevel' && e.init?.cwd !== ROOT) return ran('', 128, 'not a git repository')
     return tool === 'glab' ? glabAnswer(state, args, e.init?.stdin) : gitAnswer(state, args)
   })
   return state
@@ -291,6 +294,15 @@ function jira(on: On): Record<string, string> {
   })
   return statuses
 }
+
+test('a mod loaded after the session started still finds the repository', async ($, on) => {
+  const state = world(on)
+  await $.command.run({ command: 'ez-flow', args: '' } as CommandRunInput)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /hors d'un dépôt git/ })).toBeUndefined()
+  expect(state.lines).toContain('git rev-parse --show-toplevel')
+  await ui.unmount()
+})
 
 test('Hotfix → production proposes the next tag, an existing tag greys Lancer', async ($, on) => {
   world(on)

@@ -398,6 +398,20 @@ test('without the preprods option, Release → preprod is not offered, with its 
   await ui.unmount()
 })
 
+test("the repository's .git/claude-mods/ez-flow.json replaces the options it gives", { options: PREPRODS }, async ($, on) => {
+  const read: string[] = []
+  world(on)
+  on('fs.read', (_, e) => {
+    read.push(e.path)
+    return { value: '{"preprods": "", "unknown": "x", "mainBranch": 3}' }
+  })
+  const ui = await open($)
+  const options = (await ui.find({ type: 'Select', key: 'path' }))?.props.options as Array<{ value: string }>
+  expect(options.map(option => option.value)).toEqual(['hotfix', 'release'])
+  expect(read).toEqual([`${ROOT}/.git/claude-mods/ez-flow.json`])
+  await ui.unmount()
+})
+
 test('the MR list filters on a ticket, Lancer then runs the whole path', async ($, on) => {
   const w = world(on)
   const ui = await open($)

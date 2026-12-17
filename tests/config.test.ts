@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { DEFAULTS, isJiraOn, jiraServerFrom, jiraSiteFrom, parsePreprods, readConfig, withJira } from '../hooks/config'
+import { DEFAULTS, isJiraOn, jiraServerFrom, jiraSiteFrom, parsePreprods, readConfig, withJira, withProject } from '../hooks/config'
 
 test('defaults', () => {
   expect(readConfig({})).toEqual({
@@ -84,4 +84,12 @@ test('detected values fill only what the options leave empty, and only both at o
   expect([half.atlassianServer, half.jiraSite]).toEqual(['chosen', 'example.atlassian.net'])
   expect(withJira(DEFAULTS, 'atlassian-example', '')).toEqual(DEFAULTS)
   expect(isJiraOn(withJira(DEFAULTS, '', 'example.atlassian.net'))).toBe(false)
+})
+
+test("a repository's file replaces only the known options it gives as text", () => {
+  const global = { preprods: 'a=A', mainBranch: 'main' }
+  expect(withProject(global, '{"preprods": "", "mainBranch": 3, "other": "x"}')).toEqual({ preprods: '', mainBranch: 'main' })
+  expect(withProject(global, null)).toBe(global)
+  expect(withProject(global, 'not json')).toBe(global)
+  expect(withProject(global, '["preprods"]')).toBe(global)
 })

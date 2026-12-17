@@ -2,8 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, Register, RenderElement, Timer, UiPressArgument } from 'claude-code'
 
 import type { Config } from './config'
-import { isJiraOn, readConfig } from './config'
-import { broughtAlong, errorLine, fetchAll, repoRoot, tags } from './git'
+import { isJiraOn, readConfig, withProject } from './config'
+import { broughtAlong, commonDir, errorLine, fetchAll, repoRoot, tags } from './git'
 import { candidates, glab, glabSetup, projectId } from './gitlab'
 import { detectJira } from './jira'
 import { matchesFilter, originOf } from './mrs'
@@ -82,6 +82,8 @@ type View = { els: Els; draft: Draft; run: Run | null; isBusy: boolean; isAbando
 
 // Options in force; Jira detected once found; the session's repository and its tags.
 let config: Config = readConfig({})
+// The options as /config sets them, before the repository's own file.
+let globalOptions: Readonly<Record<string, unknown>> = {}
 let detected: Config | null = null
 let root: string | null = null
 type Tags = { main: string[]; all: string[]; isRead: boolean }
@@ -98,7 +100,13 @@ let pending: { key: string; timer: Timer } | null = null
 
 async function rootOf($: EngineInterface): Promise<string | null> {
   // Read when needed, not at session.start: a mod enabled during the session never sees that event.
-  if (root === null) root = await repoRoot($, await $.session.root())
+  if (root !== null) return root
+  root = await repoRoot($, await $.session.root())
+  if (root !== null) {
+    const file = await $.fs.read(`${await commonDir($, root)}/claude-mods/ez-flow.json`).catch(() => null)
+    config = readConfig(withProject(globalOptions, typeof file === 'string' ? file : null))
+    detected = null
+  }
   return root
 }
 
@@ -856,7 +864,8 @@ function drawPane($: EngineInterface, v: View): RenderElement {
 }
 
 export const register: Register = (on, options) => {
-  config = readConfig(options as Readonly<Record<string, unknown>>)
+  globalOptions = options as Readonly<Record<string, unknown>>
+  config = readConfig(globalOptions)
   detected = null
   root = null
   hasLoaded = false

@@ -126,10 +126,14 @@ export async function isUpToDate($: EngineInterface, root: string, branch: strin
 }
 
 async function worktreePath($: EngineInterface, root: string, tag: string): Promise<string> {
+  return `${await commonDir($, root)}/ez-flow/${tag}`
+}
+
+// The repository's .git, shared by the clone and its worktrees, as an absolute path.
+export async function commonDir($: EngineInterface, root: string): Promise<string> {
   const run = await git($, root, ['rev-parse', '--git-common-dir'])
   const common = run.stdout.trim() || '.git'
-  const absolute = common.startsWith('/') ? common : `${root}/${common}`
-  return `${absolute}/ez-flow/${tag}`
+  return common.startsWith('/') ? common : `${root}/${common}`
 }
 
 // Our entry in `git worktree list --porcelain`: null if not listed, else whether git marks it prunable.

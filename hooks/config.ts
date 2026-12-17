@@ -54,6 +54,20 @@ function statusesOr(value: unknown, fallback: string[]): string[] {
   return names.length > 0 ? names : fallback
 }
 
+// The options of one repository: the global ones, each given by its .git/claude-mods/ez-flow.json (a JSON object with
+// the options' names and their /config values) replaced. Unreadable or not an object: the global options alone.
+export function withProject(options: Readonly<Record<string, unknown>>, file: string | null): Readonly<Record<string, unknown>> {
+  if (file === null) return options
+  try {
+    const parsed: unknown = JSON.parse(file)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return options
+    const own = Object.entries(parsed).filter(([key, value]) => key in DEFAULTS && typeof value === 'string')
+    return { ...options, ...Object.fromEntries(own) }
+  } catch {
+    return options
+  }
+}
+
 export function readConfig(options: Readonly<Record<string, unknown>>): Config {
   const host = (raw: string) => HOST.test(raw)
   const server = (raw: string) => SERVER.test(raw)

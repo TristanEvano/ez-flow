@@ -55,6 +55,19 @@ transition directe vers un état, ez-flow suit le plus court chemin que les dern
 état ont pris (lu dans leur historique, sans passer par un état terminé). Un ticket qui ne peut pas être déplacé
 n'arrête pas le parcours : il est signalé dans une notification et sur l'écran de fin.
 
+### Options d'un dépôt
+
+Les options valent pour tous les dépôts. Pour en changer certaines dans un dépôt, écrivez-les dans
+`.git/claude-mods/ez-flow.json` de son clone : jamais versionné, commun au clone et à ses worktrees. Les clés sont
+les noms des options (`gitlabHost`, `mainBranch`, `developBranch`, `hotfixPrefix`, `releasePrefix`, `preprods`,
+`mrTemplate`, `atlassianServer`, `jiraSite`, `prodStatus`, `preprodStatus`), les valeurs du texte écrit comme dans
+`/plugin configure`. Une option absente du fichier garde sa valeur globale ; un fichier illisible est ignoré. Lu à
+l'ouverture du panneau, une fois par session.
+
+```json
+{ "preprods": "feature/deploy-preprod=In testing - Preprod", "preprodStatus": "A recetter" }
+```
+
 ## Utilisation
 
 `/ez-flow` ouvre le panneau (il ne s'ouvre pas seul) sur un formulaire d'un seul écran, chaque champ recalculé

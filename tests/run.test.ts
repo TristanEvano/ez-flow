@@ -578,6 +578,17 @@ test('the preprod MR description gets its tag section once', async () => {
   expect(s.lines.some(line => line.includes('-X PUT'))).toBe(false)
 })
 
+test('a new preprod tag replaces the sections of earlier tags, the MR text above them kept', async () => {
+  const { engine, s } = world()
+  const preprod = cfg.preprods[0] ?? null
+  const start = { ...doneUntil(planRun('preprod', '3.13.0-rc2', [{ ...MR12, targetBranch: 'develop' }], cfg, preprod, 0), 'preprod-mr'), technical: 'tech', business: 'métier' }
+  const earlier = 'avant\n\n## 3.13.0-rc0\n\nx\n\n## Commandes à jouer :\n- a\n\n## 3.13.0-rc1\n\ny\n\n## Changelog métier\n\n```markdown\nz\n```'
+  s.mrs.push({ iid: 90, source: 'feature/deploy-preprod', target: 'develop', web_url: 'https://gitlab.example.com/group/app/-/merge_requests/90', description: earlier })
+  const run = await runStep(engine, ROOT, start, cfg)
+  expect(run.steps.find(step => step.id === 'preprod-mr')?.state).toBe('done')
+  expect(s.mrs[0]?.description).toBe('avant\n\n## 3.13.0-rc2\n\ntech\n\n## Changelog métier\n\n```markdown\nmétier\n```')
+})
+
 // The merge of !12's branch into hotfix/3.12.1, as the detached worktree holds it.
 const UNDER_WAY = { HEAD: 't1', 'origin/hotfix/3.12.1': 't1', MERGE_HEAD: 's1', 'origin/feature/PROJ-12-login': 's1' }
 const CONCLUDE = 'git commit -a --no-edit'

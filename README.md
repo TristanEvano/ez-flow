@@ -108,8 +108,9 @@ revient à l'attente du pipeline, sans merger.
 Pas d'attente de pipeline en preprod : la MR de preprod est un brouillon vers `develop`, jamais mergée par ez-flow.
 
 En preprod : préparer la branche et sa MR vers `develop` ; merger chaque MR (label posé, ni redirection ni
-suppression) ; rédiger les changelogs technique et métier et les ajouter à la description de la MR de preprod sous `## <tag>` ;
-poser le tag ; passer les tickets à l'état visé.
+suppression) ; rédiger les changelogs technique et métier et les mettre dans la description de la MR de preprod
+sous `## <tag>`, à la place des sections des tags précédents (le texte écrit au-dessus est gardé) ; poser le tag ;
+passer les tickets à l'état visé.
 
 À la fin : tag, lien de la MR, branches, tickets déplacés, inchangés ou non déplacés (avec la raison), et le **changelog métier**, avec
 **Copier**.

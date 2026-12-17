@@ -38,7 +38,7 @@ import type { Mr } from './mrs'
 import { isSha } from './mrs'
 import type { Run, Step, StepId, StepState } from './steps'
 import { isRun, nextStep, setStep, storeKey } from './steps'
-import { checkTag } from './version'
+import { checkTag, parseTag } from './version'
 
 type Ctx = { root: string; run: Run; config: Config }
 // from: what is merged, the MR's head seen in the form or origin/<source>.
@@ -462,7 +462,11 @@ async function preprodMr($: EngineInterface, ctx: Ctx): Promise<Ended> {
   if (found === null) return failed(`MR ${run.branch} → ${config.developBranch} introuvable`)
   const isWritten = found.description.split('\n').some(line => line.trim() === `## ${run.tag}`)
   if (isWritten) return { ...DONE, patch: { mrUrl: found.webUrl } }
-  const description = `${found.description}\n\n## ${run.tag}\n\n${changelogs(run)}`
+  // The MR's own text kept, the sections of earlier tags replaced by this one.
+  const own = found.description.split('\n')
+  const firstTag = own.findIndex(line => parseTag(/^##\s+(\S+)\s*$/.exec(line)?.[1] ?? '') !== null)
+  const kept = (firstTag < 0 ? own : own.slice(0, firstTag)).join('\n').trimEnd()
+  const description = `${kept}\n\n## ${run.tag}\n\n${changelogs(run)}`
   const done = await setDescription($, root, project, found.iid, description)
   return { ...ended(done), patch: { mrUrl: found.webUrl } }
 }

@@ -40,7 +40,7 @@ test('hotfix path', () => {
   expect(run.steps[1]?.label).toBe('Créer hotfix/3.12.1 depuis main')
   expect(run.steps[0]?.label).toBe('Vérifier main, develop, le tag et les droits')
   expect(run.steps[2]?.label).toBe('Merger !12 dans hotfix/3.12.1 et supprimer sa branche')
-  expect(run.steps[4]?.label).toBe('Rédiger le changelog technique')
+  expect(run.steps[4]?.label).toBe('Rédiger les changelogs technique et métier')
   expect(run.steps[5]?.label).toBe('Créer la MR hotfix/3.12.1 → main')
   expect(run.steps[6]?.label).toBe('Attendre le pipeline de la MR hotfix/3.12.1 → main')
   expect(run.steps[11]?.label).toBe('Passer les tickets à Terminé')

@@ -11,6 +11,8 @@ import { planRun, setStep, storeKey } from '../hooks/steps'
 const ROOT = '/work/app'
 const PREPRODS = { preprods: 'feature/deploy-preprod=In testing - Preprod 1' }
 const BUSINESS = 'La connexion fonctionne de nouveau.'
+// The MR description when Claude answers BUSINESS to both changelogs.
+const WITH_BUSINESS = `${BUSINESS}\n\n## Changelog métier\n\n\`\`\`markdown\n${BUSINESS}\n\`\`\``
 const PIPELINE_URL = 'https://gitlab.example.com/group/app/-/pipelines/500'
 // The run's MR as GitLab reads it: its head commit and its head pipeline (null: none yet).
 const MR90 = 'api projects/42/merge_requests/90'
@@ -519,7 +521,7 @@ test('a hotfix of 2 MRs: one press on Lancer goes to the end screen, MR created,
   expect(await isEnded(ui)).toBe(true)
   expect(mergesOf(w, 'feature/PROJ-12-login')).toHaveLength(1)
   expect(mergesOf(w, 'feature/PROJ-13-export')).toHaveLength(1)
-  expect(w.posted.map(body => body.description)).toEqual([cleanReply(BUSINESS)])
+  expect(w.posted.map(body => body.description)).toEqual([WITH_BUSINESS])
   expect(pipelineReads(w)).toBe(1)
   expect(w.lines).toContain('git push origin refs/tags/3.12.1')
   expect(statuses).toEqual({ 'PROJ-12': 'Terminé', 'PROJ-13': 'Terminé' })
@@ -728,14 +730,14 @@ test('Claude down stops the chain at the changelog, Reprendre drafts it again an
   const ui = await open($)
   await ui.press({ key: 'resume' })
   expect(await infoOf(ui, 'step-mr:12')).toBe('✓ !12 Connexion')
-  expect(await infoOf(ui, 'step-changelog')).toBe('✗ Changelog technique')
+  expect(await infoOf(ui, 'step-changelog')).toBe('✗ Changelogs')
   expect((await ui.find({ type: 'Text', text: /^Claude n'a pas/ }))?.text).toBe("Claude n'a pas rédigé le changelog (api-error)")
-  expect(await progressOf(ui)).toBe('Arrêté : Changelog technique 3/10')
+  expect(await progressOf(ui)).toBe('Arrêté : Changelogs 3/10')
   expect(await labelOf(ui, 'resume')).toBe('Reprendre')
   expect(w.posted).toEqual([])
   w.isModelDown = false
   await ui.press({ key: 'resume' })
-  expect(w.posted.map(body => body.description)).toEqual([cleanReply(BUSINESS)])
+  expect(w.posted.map(body => body.description)).toEqual([WITH_BUSINESS])
   expect(await isEnded(ui)).toBe(true)
   await ui.unmount()
 })
@@ -791,7 +793,7 @@ test('a run saved with the former long labels shows the short ones, each MR a li
   expect(await ui.find({ type: 'Text', text: /supprimer sa branche/ })).toBeUndefined()
   expect(await infoOf(ui, 'step-mr:12')).toBe('○ !12 Connexion')
   expect((await ui.find({ type: 'Link', text: '!12 Connexion' }))?.props.href).toBe(MR12.webUrl)
-  expect(await infoOf(ui, 'step-changelog')).toBe('○ Changelog technique')
+  expect(await infoOf(ui, 'step-changelog')).toBe('○ Changelogs')
   expect(await infoOf(ui, 'step-branch-mr')).toBe('○ MR hotfix/3.12.1 → main')
   expect((await ui.find({ type: 'Link', text: 'MR hotfix/3.12.1 → main' }))?.props.href).toBe(saved.mrUrl)
   await ui.unmount()

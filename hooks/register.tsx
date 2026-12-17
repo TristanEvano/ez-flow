@@ -7,7 +7,7 @@ import { broughtAlong, errorLine, fetchAll, repoRoot, tags } from './git'
 import { candidates, glab, glabSetup, projectId } from './gitlab'
 import { detectJira } from './jira'
 import { matchesFilter, originOf } from './mrs'
-import { askConflictFix, dropRun, leftovers, loadRun, runStep, saveRun, writeChangelog } from './run'
+import { askConflictFix, dropRun, leftovers, loadRun, missingChangelog, runStep, saveRun, writeChangelog } from './run'
 import { isAwaitingPipeline, nextStep, planRun, setStep } from './steps'
 import { checkTag, parseTag, proposeTag, rcFor } from './version'
 import type { Brought, Draft, Kind, Mr, Run, Step, StepState } from '../types'
@@ -362,21 +362,23 @@ async function drive($: EngineInterface): Promise<void> {
   while (isGoing) isGoing = await advance($)
 }
 
-// The next step, the technical changelog drafted by Claude first when it waits for it; true once it is done.
+// The next step, its changelogs drafted by Claude first when it waits for them; true once it is done.
 async function advance($: EngineInterface): Promise<boolean> {
   const run = await read($, current)
   const step = run === null ? null : nextStep(run)
   if (run === null || step === null) return false
-  if (step.id === 'changelog' && run.technical === null) return draftTechnical($)
+  const missing = missingChangelog(run)
+  if (step.id === 'changelog' && missing !== null) return draftMissing($, missing)
   await execute($)
   const after = await read($, current)
   if (after !== null && isAwaitingPipeline(after)) schedulePipelineCheck($, after, PIPELINE_MS)
   return after?.steps.find(one => one.id === step.id)?.state === 'done'
 }
 
-async function draftTechnical($: EngineInterface): Promise<boolean> {
-  await draftChangelog($, 'technical')
-  return (await read($, current))?.technical !== null
+async function draftMissing($: EngineInterface, which: 'technical' | 'business'): Promise<boolean> {
+  await draftChangelog($, which)
+  const after = await read($, current)
+  return after !== null && after[which] !== null
 }
 
 async function launchAndDrive($: EngineInterface): Promise<void> {
@@ -661,7 +663,7 @@ function stepLabel(run: Run, step: Step): string {
     check: 'Vérifications',
     branch: `Branche ${b}`,
     'preprod-branch': `Branche ${b}`,
-    changelog: 'Changelog technique',
+    changelog: 'Changelogs',
     'branch-mr': `MR ${b} → ${config.mainBranch}`,
     'preprod-mr': `MR ${b}`,
     'merge-main': `Merge dans ${config.mainBranch}`,
@@ -682,7 +684,7 @@ function actionOf(run: Run, step: Step): string {
     check: 'Vérifications',
     branch: `Création de ${b}`,
     'preprod-branch': `Création de ${b}`,
-    changelog: 'Rédaction du changelog',
+    changelog: 'Rédaction des changelogs',
     'branch-mr': 'Création de la MR',
     'preprod-mr': 'Description de la MR',
     pipeline: 'En attente du pipeline',

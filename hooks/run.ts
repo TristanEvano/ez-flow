@@ -110,7 +110,7 @@ async function perform($: EngineInterface, ctx: Ctx, step: Step): Promise<Ended>
     check: one => check($, one),
     branch: one => createBranch($, one),
     'preprod-branch': one => preprodBranch($, one),
-    changelog: async one => (one.run.technical === null ? { state: 'todo', detail: null } : DONE),
+    changelog: async one => (missingChangelog(one.run) === null ? DONE : { state: 'todo', detail: null }),
     'branch-mr': one => branchMr($, one),
     pipeline: one => awaitPipeline($, one),
     'preprod-mr': one => preprodMr($, one),
@@ -409,7 +409,7 @@ async function branchMr($: EngineInterface, ctx: Ctx): Promise<Ended> {
   if (project === null) return failed(NO_PROJECT)
   const found = await findMr($, root, project, run.branch, config.mainBranch)
   if (found !== null) return { ...DONE, patch: { mrUrl: found.webUrl, mrAt: await $.clock.now() } }
-  const mr = { source: run.branch, target: config.mainBranch, title: mrTitle(run), description: run.technical ?? '', draft: false }
+  const mr = { source: run.branch, target: config.mainBranch, title: mrTitle(run), description: changelogs(run), draft: false }
   const created = await createMr($, root, project, mr)
   return 'error' in created ? failed(created.error) : { ...DONE, patch: { mrUrl: created.webUrl, mrAt: await $.clock.now() } }
 }
@@ -462,7 +462,7 @@ async function preprodMr($: EngineInterface, ctx: Ctx): Promise<Ended> {
   if (found === null) return failed(`MR ${run.branch} → ${config.developBranch} introuvable`)
   const isWritten = found.description.split('\n').some(line => line.trim() === `## ${run.tag}`)
   if (isWritten) return { ...DONE, patch: { mrUrl: found.webUrl } }
-  const description = `${found.description}\n\n## ${run.tag}\n\n${run.technical ?? ''}`
+  const description = `${found.description}\n\n## ${run.tag}\n\n${changelogs(run)}`
   const done = await setDescription($, root, project, found.iid, description)
   return { ...ended(done), patch: { mrUrl: found.webUrl } }
 }
@@ -586,11 +586,29 @@ export async function writeChangelog(
   const prompt = which === 'technical' ? technicalPrompt(input) : businessPrompt(input)
   const reply = await $.model.complete({ model: 'sonnet', prompt, maxTokens: 8192 }).catch(() => null)
   const text = reply?.isAnswered ? cleanReply(reply.text) : ''
-  if (text === '' && which === 'business') return { ...run, businessError: notWritten(reasonOf(reply)) }
-  if (text === '') return changelogFailed(run, reasonOf(reply))
   const changelog = run.steps.find(one => one.id === 'changelog')
+  // Asked from the end screen, for a run whose step ended before the business changelog was part of it.
+  const isLate = changelog === undefined || changelog.state === 'done'
+  if (text === '' && which === 'business' && isLate) return { ...run, businessError: notWritten(reasonOf(reply)) }
+  if (text === '') return changelogFailed(run, reasonOf(reply))
   const written = which === 'technical' ? { ...run, technical: text } : { ...run, business: text, businessError: null }
-  return changelog === undefined || changelog.state === 'done' ? written : setStep(written, 'changelog', 'todo', null)
+  return isLate ? written : setStep(written, 'changelog', 'todo', null)
+}
+
+// The changelog Claude has still to write for the changelog step, technical first.
+export function missingChangelog(run: Run): 'technical' | 'business' | null {
+  if (run.technical === null) return 'technical'
+  return run.business === null ? 'business' : null
+}
+
+// The MR's description: the technical changelog, then the business one in a code block GitLab offers to copy.
+// A run saved before 1.9.0 past its changelog step has no business changelog: the technical one alone.
+function changelogs(run: Run): string {
+  const { technical, business } = run
+  if (business === null) return technical ?? ''
+  const longest = Math.max(2, ...(business.match(/`+/g) ?? []).map(ticks => ticks.length))
+  const fence = '`'.repeat(longest + 1)
+  return `${technical ?? ''}\n\n## Changelog métier\n\n${fence}markdown\n${business}\n${fence}`
 }
 
 function reasonOf(reply: ModelCompleteResult | null): string {
@@ -602,7 +620,7 @@ function notWritten(reason: string): string {
   return `Claude n'a pas rédigé le changelog (${reason})`
 }
 
-// The technical changelog's motive on its step, a step already done keeping its state.
+// Why a changelog was not written, on its step, a step already done keeping its state.
 function changelogFailed(run: Run, reason: string): Run {
   const state = run.steps.find(one => one.id === 'changelog')?.state === 'done' ? 'done' : 'failed'
   return setStep(run, 'changelog', state, notWritten(reason))

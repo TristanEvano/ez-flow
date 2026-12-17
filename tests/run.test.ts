@@ -4,7 +4,7 @@ import type { EngineInterface, McpToolResult, ModelCompleteRequest, ModelComplet
 import type { Config } from '../hooks/config'
 import { readConfig } from '../hooks/config'
 import type { Mr } from '../hooks/mrs'
-import { askConflictFix, loadRun, mrTitle, readTemplate, runStep, saveRun, writeChangelog } from '../hooks/run'
+import { askConflictFix, loadRun, missingChangelog, mrTitle, readTemplate, runStep, saveRun, writeChangelog } from '../hooks/run'
 import type { Run } from '../hooks/steps'
 import { nextStep, planRun, setStep, storeKey } from '../hooks/steps'
 
@@ -224,7 +224,11 @@ async function walk(engine: EngineInterface, start: Run, config: Config): Promis
   for (let turn = 0; turn < 40; turn += 1) {
     const step = nextStep(run)
     if (step === null || (step.state !== 'todo' && step.state !== 'running')) return run
-    if (step.id === 'changelog' && run.technical === null) run = await writeChangelog(engine, run, config, 'technical')
+    for (let which = missingChangelog(run); step.id === 'changelog' && which !== null; which = missingChangelog(run)) {
+      const before = run
+      run = await writeChangelog(engine, run, config, which)
+      if (run[which] === null || run === before) break
+    }
     run = await runStep(engine, ROOT, run, config)
   }
   return run
@@ -249,7 +253,7 @@ const hotfix = () => planRun('hotfix', '3.12.1', [MR12], cfg, null, 0)
 function doneUntil(run: Run, id: string): Run {
   const at = run.steps.findIndex(step => step.id === id)
   const steps = run.steps.map((step, index) => (index < at ? { ...step, state: 'done' as const } : step))
-  return { ...run, steps, worktree: `${ROOT}/.git/ez-flow/${run.tag}`, technical: 'x' }
+  return { ...run, steps, worktree: `${ROOT}/.git/ez-flow/${run.tag}`, technical: 'x', business: 'y' }
 }
 
 const changes = (s: { lines: string[] }) => s.lines.filter(line => line.startsWith('git checkout') || line.startsWith('git merge'))
@@ -298,7 +302,7 @@ test('a whole hotfix with one MR', async () => {
     source_branch: 'hotfix/3.12.1',
     target_branch: 'main',
     title: '🔥 Hotfix/3.12.1',
-    description: '## 3.12.1\n- PROJ-12',
+    description: '## 3.12.1\n- PROJ-12\n\n## Changelog métier\n\n```markdown\n## 3.12.1\n- PROJ-12\n```',
     assignee_ids: [5],
   })
   expect(s.store.get(storeKey(ROOT))).toEqual(run)
@@ -383,7 +387,7 @@ test('a release to preprod', async () => {
     description: '',
     assignee_ids: [5],
   })
-  expect(s.mrs[0]?.description).toBe('\n\n## 3.13.0-rc0\n\n## 3.12.1\n- PROJ-12')
+  expect(s.mrs[0]?.description).toBe('\n\n## 3.13.0-rc0\n\n## 3.12.1\n- PROJ-12\n\n## Changelog métier\n\n```markdown\n## 3.12.1\n- PROJ-12\n```')
   expect(inOrder(s.lines, [
     'git checkout --detach --end-of-options origin/develop',
     'git push origin HEAD:refs/heads/feature/deploy-preprod',
@@ -497,7 +501,9 @@ test('the changelog step waits for its text', async () => {
   const ready = setStep(setStep(setStep(hotfix(), 'check', 'done'), 'branch', 'done'), 'mr:12', 'done')
   const waiting = await runStep(engine, ROOT, ready, cfg)
   expect(nextStep(waiting)).toMatchObject({ id: 'changelog', state: 'todo' })
-  const written = await runStep(engine, ROOT, { ...waiting, technical: 'texte' }, cfg)
+  const technical = await runStep(engine, ROOT, { ...waiting, technical: 'texte' }, cfg)
+  expect(nextStep(technical)).toMatchObject({ id: 'changelog', state: 'todo' })
+  const written = await runStep(engine, ROOT, { ...technical, business: 'métier' }, cfg)
   expect(written.steps.find(step => step.id === 'changelog')?.state).toBe('done')
 })
 
@@ -634,6 +640,23 @@ test('an MR step without a worktree saves the one it prepares, so Claude can be 
   expect(run.worktree).toBe(WT)
   await askConflictFix(engine, run, cfg)
   expect(s.prompts[0]).toContain(`le merge de feature/PROJ-12-login dans hotfix/3.12.1 est en conflit dans le worktree ${WT}`)
+})
+
+test('a Claude error on the business changelog during the run fails the changelog step', async () => {
+  const { engine, s } = world()
+  s.answer = { isAnswered: false, reason: 'api-error' } as unknown as ModelCompleteResult
+  const run = await writeChangelog(engine, { ...hotfix(), technical: 'texte' }, cfg, 'business')
+  expect(run.business).toBe(null)
+  expect(run.steps.find(step => step.id === 'changelog')).toMatchObject({ state: 'failed', detail: "Claude n'a pas rédigé le changelog (api-error)" })
+})
+
+test('a business changelog with a code block gets a longer fence in the MR description', async () => {
+  const { engine, s } = world()
+  s.remote.add('hotfix/3.12.1')
+  const ready = { ...doneUntil(hotfix(), 'branch-mr'), technical: 'tech', business: 'a\n```sh\nb\n```' }
+  await runStep(engine, ROOT, ready, cfg)
+  const created = s.stdins.find(one => one.body !== null && (one.body as { description?: string }).description !== undefined)
+  expect((created?.body as { description: string }).description).toBe('tech\n\n## Changelog métier\n\n````markdown\na\n```sh\nb\n```\n````')
 })
 
 test('a Claude error on the business changelog is kept apart, the changelog step untouched', async () => {

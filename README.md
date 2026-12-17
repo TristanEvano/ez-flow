@@ -84,7 +84,7 @@ d'après ceux du dessus :
 
 Étapes d'un hotfix ou d'une release vers la production : vérifier `main`, `develop`, le tag et les droits de push ;
 créer la branche ; merger chaque MR dans la branche (la MR est redirigée vers elle, puis sa branche source supprimée
-une fois la MR mergée) ; rédiger le changelog technique ; créer la MR de la branche ; attendre son pipeline ; merger
+une fois la MR mergée) ; rédiger les changelogs technique et métier ; créer la MR de la branche ; attendre son pipeline ; merger
 dans `main` ; poser le tag ; merger dans `develop` ; supprimer la branche ; passer les tickets à l'état visé.
 
 ### Attente du pipeline (production)
@@ -108,11 +108,11 @@ revient à l'attente du pipeline, sans merger.
 Pas d'attente de pipeline en preprod : la MR de preprod est un brouillon vers `develop`, jamais mergée par ez-flow.
 
 En preprod : préparer la branche et sa MR vers `develop` ; merger chaque MR (label posé, ni redirection ni
-suppression) ; rédiger le changelog technique et l'ajouter à la description de la MR de preprod sous `## <tag>` ;
+suppression) ; rédiger les changelogs technique et métier et les ajouter à la description de la MR de preprod sous `## <tag>` ;
 poser le tag ; passer les tickets à l'état visé.
 
-À la fin : tag, lien de la MR, branches, tickets déplacés, inchangés ou non déplacés (avec la raison), et le **changelog métier** (à rédiger avec
-Claude, puis **Copier**).
+À la fin : tag, lien de la MR, branches, tickets déplacés, inchangés ou non déplacés (avec la raison), et le **changelog métier**, avec
+**Copier**.
 
 ### Votre copie de travail n'est pas touchée
 
@@ -124,13 +124,16 @@ et l'ajout ou le retrait du worktree.
 
 ### Changelogs
 
-Deux changelogs, rédigés par Claude hors de la conversation :
+Deux changelogs, rédigés par Claude hors de la conversation pendant le déroulé, et tous deux mis dans la description
+de la MR qui porte le tag :
 
-- le **technique**, description de la MR, rédigé pendant le déroulé : le format du modèle de MR du dépôt, sans rien
-  de plus (une ligne par MR avec son ticket et son lien, puis les commandes à jouer de toutes les MR, sans doublon) ;
-  les descriptions des MR n'y sont pas recopiées ;
-- le **métier**, sur bouton à l'écran de fin : très court, en deux sections, « Évolutions et corrections
-  fonctionnelles » et « Corrections et mises à jour techniques », sans lien, branche ni commande.
+- le **technique** : le format du modèle de MR du dépôt, sans rien de plus (une ligne par MR avec son ticket et son
+  lien, puis les commandes à jouer de toutes les MR, sans doublon) ; les descriptions des MR n'y sont pas recopiées ;
+- le **métier**, sous « Changelog métier », dans un bloc de code que GitLab propose de copier : très court, en deux
+  sections, « Évolutions et corrections fonctionnelles » et « Corrections et mises à jour techniques », sans lien,
+  branche ni commande. L'écran de fin l'affiche aussi, avec **Copier**.
+
+Si Claude ne rédige pas l'un des deux, l'étape s'arrête et **Reprendre** le redemande.
 
 ### Conflits
 
